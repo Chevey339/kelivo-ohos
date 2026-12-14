@@ -93,6 +93,32 @@ export async function readBinaryFile(path: string): Promise<Uint8Array> {
   }
 }
 
+export async function readBinaryFileBounded(path: string, maxBytes: number): Promise<Uint8Array> {
+  const limit = Math.max(1, Math.floor(maxBytes));
+  const file = await fs.open(path, fs.OpenMode.READ_ONLY);
+  try {
+    const size = (await fs.stat(file.fd)).size;
+    if (size > limit) {
+      throw new Error(`文件大小 (${Math.ceil(size / 1024)} KiB) 超过读取上限 (${Math.max(1, Math.round(limit / 1024))} KiB)`);
+    }
+    const out = new Uint8Array(size);
+    let offset = 0;
+    while (offset < size) {
+      const buf = new ArrayBuffer(Math.min(size - offset, 65536));
+      const read = await fs.read(file.fd, buf);
+      if (!read) break;
+      if (offset + read > limit) {
+        throw new Error(`文件读取超过上限 (${Math.max(1, Math.round(limit / 1024))} KiB)`);
+      }
+      out.set(new Uint8Array(buf, 0, read), offset);
+      offset += read;
+    }
+    return offset === size ? out : out.subarray(0, offset);
+  } finally {
+    await fs.close(file);
+  }
+}
+
 export async function readFileHandleBytes(file: fs.File): Promise<Uint8Array> {
   const length = (await fs.stat(file.fd)).size;
   const bytes = new Uint8Array(length);
@@ -105,6 +131,43 @@ export async function readFileHandleBytes(file: fs.File): Promise<Uint8Array> {
     offset += read;
   }
   return bytes;
+}
+
+export async function copyFileHandleBounded(srcFile: fs.File, destPath: string, maxBytes: number): Promise<number> {
+  const limit = Math.max(1, Math.floor(maxBytes));
+  const length = (await fs.stat(srcFile.fd)).size;
+  if (length > limit) {
+    throw new Error(`导入文件大小 (${Math.ceil(length / (1024 * 1024))} MiB) 超过工作区单文件上限 (${Math.max(1, Math.round(limit / (1024 * 1024)))} MiB)`);
+  }
+  const dest = await fs.open(destPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  let totalWritten = 0;
+  let exceeded = false;
+  try {
+    const buf = new ArrayBuffer(65536);
+    while (true) {
+      const read = await fs.read(srcFile.fd, buf);
+      if (!read || read <= 0) break;
+      if (totalWritten + read > limit) {
+        exceeded = true;
+        throw new Error(`导入文件超过工作区单文件上限 (${Math.max(1, Math.round(limit / (1024 * 1024)))} MiB)`);
+      }
+      const slice = read === buf.byteLength ? buf : buf.slice(0, read);
+      let written = 0;
+      while (written < read) {
+        const w = await fs.write(dest.fd, written === 0 ? slice : slice.slice(written));
+        if (w <= 0) throw new Error('写入工作区文件失败');
+        written += w;
+      }
+      totalWritten += read;
+    }
+    await fs.fsync(dest.fd);
+    return totalWritten;
+  } finally {
+    await fs.close(dest);
+    if (exceeded) {
+      try { await fs.unlink(destPath); } catch (_) {}
+    }
+  }
 }
 
 export async function compressImageWithMime(

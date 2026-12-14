@@ -196,6 +196,7 @@ import {
   importFlutterFullArchive
 } from '../main/ets/core/ThirdPartyImport';
 import {
+  WorkspaceLineRangeCollector,
   buildSafeAttachmentTargetPath,
   buildUnifiedDiff,
   encodeEditableTextSnapshot,
@@ -4097,6 +4098,42 @@ export default function localUnitTest() {
       const frag = '<div>hello</div>';
       const hardenedFrag = injectBrowserNoWebSocketCspMeta(frag);
       expect(hardenedFrag.startsWith('<meta http-equiv="Content-Security-Policy"')).assertTrue();
+    });
+
+    it('codex_review_round6_bounded_workspace_line_reader', 0, () => {
+      // 1. Multi-chunk line range extraction including CRLF split across chunks + early stop past endLine
+      const rangeCol = new WorkspaceLineRangeCollector(2, 3, 24000, 1024 * 1024);
+      expect(rangeCol.pushChunk('line1\r\nline2\r', 13, false)).assertTrue();
+      expect(rangeCol.pushChunk('\nline3\nline4\nline5\n', 19, false)).assertFalse();
+      expect(rangeCol.isDone()).assertTrue();
+      const rangeRes = rangeCol.finish();
+      expect(rangeRes.isBinary).assertFalse();
+      expect(rangeRes.truncatedByOutputCap).assertFalse();
+      expect(rangeRes.truncatedByScanCap).assertFalse();
+      expect(rangeRes.linesCollected).assertEqual(2);
+      expect(rangeRes.text).assertEqual('2: line2\n3: line3');
+
+      // 2. Binary file detection aborts on the very first chunk
+      const binCol = new WorkspaceLineRangeCollector(1, 10, 24000, 1024 * 1024);
+      expect(binCol.pushChunk('', 64, true)).assertFalse();
+      expect(binCol.isDone()).assertTrue();
+      expect(binCol.finish().isBinary).assertTrue();
+
+      // 3. Giant single-line file stops immediately when output cap is reached
+      const bigLineCol = new WorkspaceLineRangeCollector(1, 5, 80, 1024 * 1024);
+      const hugeLine = 'x'.repeat(500);
+      expect(bigLineCol.pushChunk(hugeLine, 500, false)).assertFalse();
+      const bigLineRes = bigLineCol.finish();
+      expect(bigLineRes.truncatedByOutputCap).assertTrue();
+      expect(bigLineRes.text.startsWith('1: xxxxx')).assertTrue();
+
+      // 4. Huge skipped prefix before startLine stops at maxScanBytes without OOM
+      const scanCapCol = new WorkspaceLineRangeCollector(50000, 50010, 24000, 128);
+      expect(scanCapCol.pushChunk('a\nb\nc\nd\n', 64, false)).assertTrue();
+      expect(scanCapCol.pushChunk('e\nf\ng\nh\n', 64, false)).assertFalse();
+      const scanCapRes = scanCapCol.finish();
+      expect(scanCapRes.truncatedByScanCap).assertTrue();
+      expect(scanCapRes.linesCollected).assertEqual(0);
     });
   });
 }

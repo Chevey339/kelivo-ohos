@@ -110,6 +110,8 @@ export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$PATH"
 "$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default test --no-daemon
 ```
 
+> **Signing note**: The tracked `build-profile.json5` intentionally contains no machine-local signing inputs, so the `assembleHap` commands above build an unsigned HAP (`entry-default-unsigned.hap`) on clean checkouts and CI runners. To build a signed HAP for device installation, either configure signing in DevEco Studio (**File → Project Structure → Signing Configs**) or place your local `signingConfigs` in the gitignored `kelivo-ArkTS/build-profile.local.json5` (automatically merged by `hvigorfile.ts`, e.g. `{ "signingConfig": "default", "signingConfigs": [...] }`).
+
 ---
 
 ## Project Structure

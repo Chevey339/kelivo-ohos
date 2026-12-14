@@ -3,9 +3,9 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import {
   clearDirectoryFiles,
+  copyFileHandleBounded,
   ensureDir,
-  readBinaryFile,
-  readFileHandleBytes,
+  readBinaryFileBounded,
   writeBinaryFile
 } from './AttachmentStore';
 import { Attachment, EnvVar, LocalWorkspace } from './Models';
@@ -14,11 +14,19 @@ import { ToolExecutionOutput } from './ToolLoop';
 import { RegisteredTool } from './ToolRegistry';
 import {
   WorkspaceDiffLine,
+  WorkspaceLineRangeCollector,
+  WorkspaceLineRangeResult,
   WorkspacePreviewKind,
   WorkspaceTextSnapshot,
   WorkspaceTextValidation,
   MAX_WORKSPACE_EDIT_BYTES,
   MAX_WORKSPACE_EDIT_LINES,
+  MAX_WORKSPACE_IMAGE_BYTES,
+  MAX_WORKSPACE_IMPORT_BYTES,
+  MAX_WORKSPACE_READ_OUTPUT_CHARS,
+  MAX_WORKSPACE_READ_SCAN_BYTES,
+  MAX_WORKSPACE_TEXT_READ_BYTES,
+  MAX_WORKSPACE_WRITE_BYTES,
   buildUnifiedDiff,
   encodeEditableTextSnapshot,
   matchSimpleGlob,
@@ -114,26 +122,88 @@ async function walkDir(
   }
 }
 
-export async function readWorkspaceText(rootPath: string, relPath: string): Promise<string> {
+export async function readWorkspaceText(
+  rootPath: string,
+  relPath: string,
+  maxBytes: number = MAX_WORKSPACE_TEXT_READ_BYTES
+): Promise<string> {
   const abs = resolveSafeWorkspacePath(rootPath, relPath);
-  const bytes = await readBinaryFile(abs);
-  return util.TextDecoder.create('utf-8').decodeToString(bytes);
+  const bytes = await readBinaryFileBounded(abs, maxBytes);
+  return util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(bytes);
+}
+
+/**
+ * Streams a workspace text file in bounded 64 KiB chunks to extract a requested 1-based line range
+ * without allocating the entire file in memory. Rejects binary files (NUL bytes) immediately.
+ */
+export async function readWorkspaceLinesBounded(
+  rootPath: string,
+  relPath: string,
+  startLine: number = 1,
+  endLine: number = Number.MAX_SAFE_INTEGER
+): Promise<WorkspaceLineRangeResult> {
+  const abs = resolveSafeWorkspacePath(rootPath, relPath);
+  const file = await fs.open(abs, fs.OpenMode.READ_ONLY);
+  try {
+    const collector = new WorkspaceLineRangeCollector(
+      startLine,
+      endLine,
+      MAX_WORKSPACE_READ_OUTPUT_CHARS,
+      MAX_WORKSPACE_READ_SCAN_BYTES
+    );
+    const decoder = util.TextDecoder.create('utf-8', { fatal: false });
+    const buf = new ArrayBuffer(65536);
+    while (!collector.isDone()) {
+      const read = await fs.read(file.fd, buf);
+      if (!read || read <= 0) {
+        break;
+      }
+      const view = new Uint8Array(buf, 0, read);
+      let hasNul = false;
+      for (let i = 0; i < read; i++) {
+        if (view[i] === 0) {
+          hasNul = true;
+          break;
+        }
+      }
+      if (hasNul) {
+        collector.pushChunk('', read, true);
+        break;
+      }
+      const chunkText = decoder.decodeToString(view, { stream: true });
+      if (!collector.pushChunk(chunkText, read, false)) {
+        break;
+      }
+    }
+    if (!collector.isDone()) {
+      const tail = decoder.decodeToString(new Uint8Array(0), { stream: false });
+      if (tail.length > 0) {
+        collector.pushChunk(tail, 0, false);
+      }
+    }
+    return collector.finish();
+  } finally {
+    await fs.close(file);
+  }
 }
 
 export async function writeWorkspaceText(rootPath: string, relPath: string, content: string): Promise<void> {
   const abs = resolveSafeWorkspacePath(rootPath, relPath);
+  const bytes = util.TextEncoder.create().encodeInto(content);
+  if (bytes.length > MAX_WORKSPACE_WRITE_BYTES) {
+    throw new Error(`写入内容超过工作区单文件上限 (${Math.round(MAX_WORKSPACE_WRITE_BYTES / (1024 * 1024))} MiB)`);
+  }
   const slashIdx = abs.lastIndexOf('/');
   if (slashIdx > 0) {
     await ensureDir(abs.slice(0, slashIdx));
   }
-  const bytes = util.TextEncoder.create().encodeInto(content);
   await writeBinaryFile(abs, bytes);
 }
 
 /** Open a workspace text file for safe preview editing (max 128 KiB, 2000 lines, no NUL bytes). */
 export async function openWorkspaceTextSnapshot(rootPath: string, relPath: string): Promise<WorkspaceTextSnapshot> {
   const abs = resolveSafeWorkspacePath(rootPath, relPath);
-  const bytes = await readBinaryFile(abs);
+  const bytes = await readBinaryFileBounded(abs, MAX_WORKSPACE_EDIT_BYTES);
   const check = validateEditableTextBytes(bytes);
   if (!check.ok) {
     throw new Error(check.reason || '该文件不支持预览编辑');
@@ -205,9 +275,8 @@ export async function importPickerFilesToWorkspace(
     const safeName = decodeURIComponent(rawName).replace(/[\\/:*?"<>|]/g, '_');
     const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
     try {
-      const bytes = await readFileHandleBytes(file);
       const dest = resolveSafeWorkspacePath(rootPath, safeName);
-      await writeBinaryFile(dest, bytes);
+      await copyFileHandleBounded(file, dest, MAX_WORKSPACE_IMPORT_BYTES);
       count += 1;
     } finally {
       await fs.close(file);
@@ -336,15 +405,13 @@ export async function executeWorkspaceTool(
 
     if (toolName === 'read_file') {
       const rel = String(args['path'] || '');
-      const full = await readWorkspaceText(root, rel);
-      const lines = full.split('\n');
-      const start = typeof args['start_line'] === 'number' ? Math.max(1, args['start_line'] as number) : 1;
-      const end = typeof args['end_line'] === 'number' ? Math.min(lines.length, args['end_line'] as number) : lines.length;
-      const chunk: string[] = [];
-      for (let i = start - 1; i < end && i < lines.length; i++) {
-        chunk.push(`${i + 1}: ${lines[i]}`);
+      const start = typeof args['start_line'] === 'number' ? Math.max(1, Math.floor(args['start_line'] as number)) : 1;
+      const end = typeof args['end_line'] === 'number' ? Math.floor(args['end_line'] as number) : Number.MAX_SAFE_INTEGER;
+      const res = await readWorkspaceLinesBounded(root, rel, start, end);
+      if (res.isBinary) {
+        return { text: `无法以文本方式读取二进制文件: ${rel}`, isError: true };
       }
-      return { text: redactEnvSecrets(chunk.join('\n').slice(0, 24000), secretValues) };
+      return { text: redactEnvSecrets(res.text, secretValues) };
     }
 
     if (toolName === 'write_file') {
@@ -409,7 +476,10 @@ export async function executeWorkspaceTool(
           continue;
         }
         try {
-          const text = await readWorkspaceText(root, item.relPath);
+          const text = await readWorkspaceText(root, item.relPath, 512000);
+          if (text.indexOf('\0') >= 0) {
+            continue;
+          }
           const lines = text.split('\n');
           for (let ln = 0; ln < lines.length && matches.length < 150; ln++) {
             const line = lines[ln];
@@ -427,10 +497,15 @@ export async function executeWorkspaceTool(
 
     if (toolName === 'view_image') {
       const rel = String(args['path'] || '');
-      const abs = resolveSafeWorkspacePath(root, rel);
-      const bytes = await readBinaryFile(abs);
       const lower = rel.toLowerCase();
-      const mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+      if (!lower.endsWith('.png') && !lower.endsWith('.jpg') && !lower.endsWith('.jpeg') && !lower.endsWith('.webp') && !lower.endsWith('.gif')) {
+        return { text: `view_image 仅支持常见图片格式 (.png/.jpg/.jpeg/.webp/.gif): ${rel}`, isError: true };
+      }
+      const abs = resolveSafeWorkspacePath(root, rel);
+      const bytes = await readBinaryFileBounded(abs, MAX_WORKSPACE_IMAGE_BYTES);
+      const mime = lower.endsWith('.png')
+        ? 'image/png'
+        : (lower.endsWith('.webp') ? 'image/webp' : (lower.endsWith('.gif') ? 'image/gif' : 'image/jpeg'));
       const b64 = new util.Base64Helper().encodeToStringSync(bytes);
       const att: Attachment = {
         name: rel,

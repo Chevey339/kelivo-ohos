@@ -270,6 +270,12 @@ export function buildUnifiedDiff(relPath: string, oldText: string, newText: stri
 
 export const MAX_WORKSPACE_EDIT_BYTES = 128 * 1024;
 export const MAX_WORKSPACE_EDIT_LINES = 2000;
+export const MAX_WORKSPACE_TEXT_READ_BYTES = 1024 * 1024;
+export const MAX_WORKSPACE_READ_SCAN_BYTES = 2 * 1024 * 1024;
+export const MAX_WORKSPACE_READ_OUTPUT_CHARS = 24000;
+export const MAX_WORKSPACE_WRITE_BYTES = 2 * 1024 * 1024;
+export const MAX_WORKSPACE_IMPORT_BYTES = 20 * 1024 * 1024;
+export const MAX_WORKSPACE_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export type WorkspacePreviewKind = 'html' | 'markdown' | 'svg' | 'mermaid' | '';
 
@@ -424,4 +430,167 @@ export function encodeEditableTextSnapshot(content: string, lineEnding: '\n' | '
   withBom[2] = 0xbf;
   withBom.set(body, 3);
   return withBom;
+}
+
+export interface WorkspaceLineRangeResult {
+  text: string;
+  isBinary: boolean;
+  truncatedByOutputCap: boolean;
+  truncatedByScanCap: boolean;
+  linesCollected: number;
+  lastLineSeen: number;
+}
+
+/**
+ * Streaming line-range collector that enforces binary detection, output character cap,
+ * and total scanned byte cap in O(1) memory without ever buffering whole files.
+ */
+export class WorkspaceLineRangeCollector {
+  private readonly startLine: number;
+  private readonly endLine: number;
+  private readonly maxOutputChars: number;
+  private readonly maxScanBytes: number;
+  private currentLine: number = 1;
+  private pendingLine: string = '';
+  private pendingCR: boolean = false;
+  private outParts: string[] = [];
+  private outChars: number = 0;
+  private scannedBytes: number = 0;
+  private isBinary: boolean = false;
+  private truncatedByOutputCap: boolean = false;
+  private truncatedByScanCap: boolean = false;
+  private pastEndLine: boolean = false;
+
+  constructor(
+    startLine: number = 1,
+    endLine: number = Number.MAX_SAFE_INTEGER,
+    maxOutputChars: number = MAX_WORKSPACE_READ_OUTPUT_CHARS,
+    maxScanBytes: number = MAX_WORKSPACE_READ_SCAN_BYTES
+  ) {
+    this.startLine = Math.max(1, Math.floor(startLine));
+    this.endLine = endLine >= this.startLine ? Math.floor(endLine) : Number.MAX_SAFE_INTEGER;
+    this.maxOutputChars = Math.max(64, Math.floor(maxOutputChars));
+    this.maxScanBytes = Math.max(64, Math.floor(maxScanBytes));
+  }
+
+  isDone(): boolean {
+    return this.isBinary || this.pastEndLine || this.truncatedByOutputCap || this.truncatedByScanCap;
+  }
+
+  private appendOutputLine(lineNumber: number, content: string): boolean {
+    const prefix = this.outParts.length > 0 ? '\n' : '';
+    const formatted = `${lineNumber}: ${content}`;
+    const remaining = this.maxOutputChars - this.outChars;
+    if (remaining <= 0) {
+      this.truncatedByOutputCap = true;
+      return false;
+    }
+    if (prefix.length + formatted.length <= remaining) {
+      this.outParts.push(formatted);
+      this.outChars += prefix.length + formatted.length;
+      return true;
+    }
+    const availForLine = remaining - prefix.length;
+    if (availForLine > 0) {
+      this.outParts.push(formatted.slice(0, availForLine));
+      this.outChars = this.maxOutputChars;
+    }
+    this.truncatedByOutputCap = true;
+    return false;
+  }
+
+  private flushLine(): boolean {
+    const ln = this.currentLine;
+    const text = this.pendingLine;
+    this.pendingLine = '';
+    this.currentLine += 1;
+    if (ln >= this.startLine && ln <= this.endLine) {
+      if (!this.appendOutputLine(ln, text)) {
+        return false;
+      }
+    }
+    if (this.currentLine > this.endLine) {
+      this.pastEndLine = true;
+      return false;
+    }
+    return true;
+  }
+
+  pushChunk(textChunk: string, rawByteLength: number, hasNulByte: boolean = false): boolean {
+    if (this.isDone()) {
+      return false;
+    }
+    if (hasNulByte || textChunk.indexOf('\0') >= 0) {
+      this.isBinary = true;
+      this.pendingLine = '';
+      return false;
+    }
+    this.scannedBytes += Math.max(0, rawByteLength);
+
+    const len = textChunk.length;
+    for (let i = 0; i < len; i++) {
+      const ch = textChunk.charAt(i);
+      if (this.pendingCR) {
+        this.pendingCR = false;
+        if (ch === '\n') {
+          if (!this.flushLine()) {
+            return false;
+          }
+          continue;
+        }
+        if (this.currentLine >= this.startLine && this.currentLine <= this.endLine) {
+          this.pendingLine += '\r';
+        }
+      }
+      if (ch === '\r') {
+        this.pendingCR = true;
+        continue;
+      }
+      if (ch === '\n') {
+        if (!this.flushLine()) {
+          return false;
+        }
+        continue;
+      }
+      if (this.currentLine >= this.startLine && this.currentLine <= this.endLine) {
+        this.pendingLine += ch;
+        const capAllowance = this.maxOutputChars - this.outChars;
+        if (this.pendingLine.length > capAllowance + 32) {
+          this.appendOutputLine(this.currentLine, this.pendingLine);
+          this.pendingLine = '';
+          this.truncatedByOutputCap = true;
+          return false;
+        }
+      }
+    }
+
+    if (!this.isDone() && this.scannedBytes >= this.maxScanBytes) {
+      this.truncatedByScanCap = true;
+      return false;
+    }
+    return true;
+  }
+
+  finish(): WorkspaceLineRangeResult {
+    if (!this.isDone() && this.pendingLine.length > 0 && this.currentLine >= this.startLine && this.currentLine <= this.endLine) {
+      this.appendOutputLine(this.currentLine, this.pendingLine);
+      this.pendingLine = '';
+    }
+    const base = this.outParts.join('\n');
+    let text = base;
+    if (this.truncatedByScanCap) {
+      const note = `\n\n[已停止扫描：已达到单次读取扫描上限 ${Math.round(this.maxScanBytes / 1024)} KiB，请缩小行号范围或查看前部内容]`;
+      text = base.length > 0 ? base + note : note.trim();
+    } else if (this.truncatedByOutputCap) {
+      text = base + `\n\n[输出已截断至 ${this.maxOutputChars} 字符，请通过 start_line / end_line 分段读取]`;
+    }
+    return {
+      text,
+      isBinary: this.isBinary,
+      truncatedByOutputCap: this.truncatedByOutputCap,
+      truncatedByScanCap: this.truncatedByScanCap,
+      linesCollected: this.outParts.length,
+      lastLineSeen: this.currentLine
+    };
+  }
 }

@@ -110,6 +110,8 @@ export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$PATH"
 "$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default test --no-daemon
 ```
 
+> **签名配置说明**：默认仓库配置不包含本机签名证书，以上 `assembleHap` 命令在全新检出或 CI 环境下会直接输出未签名 HAP（`entry-default-unsigned.hap`）。如需生成可安装到真机的已签名 HAP，可在 DevEco Studio 中通过 **File → Project Structure → Signing Configs** 配置签名，或将本地 `signingConfigs` 写入已被 `.gitignore` 忽略的 `kelivo-ArkTS/build-profile.local.json5`（`hvigorfile.ts` 会在构建时自动合并，例如 `{ "signingConfig": "default", "signingConfigs": [...] }`）。
+
 ---
 
 ## 项目结构
