@@ -1,20 +1,20 @@
 <p align="center">
-  <img src="./docs/banner.png" alt="Kelivo-ArkTS" width="100%" />
+  <img src="./kelivo-ArkTS/docs/banner.png" alt="Kelivo-ArkTS" width="100%" />
 </p>
 
 <h1 align="center">Kelivo-ArkTS</h1>
 
 <p align="center">
-  <strong>HarmonyOS NEXT（API 26）纯原生 ArkTS 多模型 AI 对话、MCP 与 Agent 自动化工作台</strong>
+  <strong>HarmonyOS NEXT（API 26.0.1）纯原生 ArkTS 多模型 AI 对话、MCP 与 Agent 自动化工作台（附根目录 Flutter OpenHarmony 源码）</strong>
 </p>
 
 <p align="center">
-  <strong>简体中文</strong> · <a href="./README.en.md">English</a>
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./kelivo-ArkTS/README.md">ArkTS 子目录文档</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/peryixing-lab/Kelivo-ArkTS/tree/kelivo-ArkTS"><img src="https://img.shields.io/badge/Branch-kelivo--ArkTS-7C3AED?style=flat-square" alt="kelivo-ArkTS Branch" /></a>
-  <img src="https://img.shields.io/badge/HarmonyOS-NEXT%20API%2026%20%C2%B7%20ArkTS-111111?style=flat-square" alt="HarmonyOS NEXT API 26 ArkTS" />
+  <img src="https://img.shields.io/badge/HarmonyOS-NEXT%20API%2026.0.1%20%C2%B7%20ArkTS-111111?style=flat-square" alt="HarmonyOS NEXT API 26.0.1 ArkTS" />
   <img src="https://img.shields.io/badge/Features-MCP%20%C2%B7%20Sandbox%20%C2%B7%2026%20Search-9333EA?style=flat-square" alt="MCP Sandbox 26 Search" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=flat-square" alt="AGPL-3.0 License" /></a>
 </p>
@@ -29,7 +29,7 @@
 
 ---
 
-> 想在纯血鸿蒙手机或平板上获得媲美桌面端的多模型 AI 工作台体验——既要支持 OpenAI / Anthropic / Gemini / ChatGPT 订阅与多 Key 轮询，又要自带 MCP 工具链、本地沙箱文件读写、多标签内置浏览器与 960vp 平板三栏分栏，同时完全脱离跨平台套壳？
+> 想在纯血鸿蒙手机、平板或 2in1 设备上获得媲美桌面端的多模型 AI 工作台体验——既要支持 OpenAI / Anthropic / Gemini / ChatGPT 订阅与多 Key 轮询，又要自带 MCP 工具链、本地沙箱文件读写、多标签内置浏览器与 960vp 平板三栏分栏，同时完全脱离跨平台套壳？
 
 在 HarmonyOS NEXT 上寻找全功能 AI 客户端时，通常会遇到这几个现实卡点：
 
@@ -37,7 +37,9 @@
 - 大多数移动端对话软件只停留在纯聊天层面，缺少可审批的 MCP 多轮工具循环、隔离文件工作区、26 种联网搜索适配器与可交互 GenUI 渲染；
 - 从其他生态（Flutter Kelivo / Cherry Studio / Chatbox）迁移历史对话、助手设定与加密云备份时，往往缺乏完整的格式对齐与无损导入能力。
 
-**`Kelivo-ArkTS`** 基于 **HarmonyOS NEXT（API 26 · Stage 模型 · 纯粹 ArkTS / ArkUI）** 原生重构打造，交互体验、协议能力与生态格式全面对齐上游 [Chevey339/kelivo](https://github.com/Chevey339/kelivo)，深度融合系统安全沙箱、Asset Store、RelationalStore SQLite、ArkWeb 8 标签浏览器与鸿蒙沉浸光感窗口适配。
+本仓库同时包含两个版本：
+- **[`kelivo-ArkTS/`](kelivo-ArkTS/)（主推）**：基于 **HarmonyOS NEXT（API 26.0.1 · 兼容 26.0.0 · Stage 模型 · 纯粹 ArkTS / ArkUI）** 原生重构打造，交互体验、协议能力与生态格式全面对齐上游 [Chevey339/kelivo](https://github.com/Chevey339/kelivo)，深度融合系统安全沙箱、Asset Store、RelationalStore SQLite、ArkWeb 8 标签浏览器与鸿蒙沉浸光感窗口适配。
+- **根目录（`lib/`、`ohos/`、`assets/`、`pubspec.yaml`）**：保留 Flutter OpenHarmony 移植版源码供参考与对照（原版说明见 [README_ZH_CN.md](README_ZH_CN.md)）。
 
 ---
 
@@ -72,10 +74,11 @@
 - **全量同步、备份与第三方迁移**：WebDAV 与 S3（AWS SigV4）云备份、AES-256-GCM + PBKDF2-SHA256 加密、范围勾选备份、本地快照（恢复前自动安全快照），以及 Flutter Kelivo 全版本 / Cherry Studio / Chatbox 导入器。
 - **统计、诊断、定时任务与系统集成**：91 天 Token 热力图、14 天分布柱状图、模型/助手排行；HTTP 与上下文抓包日志、沙箱空间分析清理、工具 Schema 描述覆写；自动化定时任务与启动补运行；双语翻译面板；6 套双模调色盘、气泡质感、壁纸、字体缩放与 **6 国语言（简中/繁中/English/한국어/Русский/Türkçe）**；震动反馈、屏幕常亮、完成通知与系统分享文本接收入口。
 
-### 5. HarmonyOS 沉浸光感与全屏窗口适配
+### 5. HarmonyOS 沉浸光感、全屏窗口与 API 26.0.1 增量适配
 - **全局光感材质方案 (`ohos.arkui.UIMaterial.state = "enable"`)**：主对话页通过 `WithTheme` + `Navigation` (`BarStyle.STACK` + `ScrollEffectType.GRADUAL_BLUR`) 实现标题栏与对话列表的纵向渐进模糊融合；顶部标题栏圆形按键使用 `ButtonType.Circle` + `ButtonStyleMode.TEXTUAL` + `ImmersiveMaterial` (`ULTRA_THIN` / `colorInvert`)，仅附着在 `Navigation` 标题栏、弹出菜单 (`bindMenu`)、`promptAction.showToast`、`bindSheet`（按设备能力切换系统材质或降级模糊）及 `Toggle`/`Slider` 控件等官方支持作用域，避免越界失效。
-- **全屏沉浸窗口与多形态避让 (`WindowController`)**：在 `EntryAbility` 窗口加载后启用 `setWindowLayoutFullScreen(true)`，统一计算系统栏、手势导航条、屏幕挖孔（横竖屏/双挖孔）及悬浮窗/自由多窗右上角标题避让矩形 (`getTitleButtonRect()`，`vp`)，并将 `windowTopInsetVp`、`windowBottomInsetVp`、`windowTitleRightAvoidVp`、`reduceMotionEnabled` 等发布至 `AppStorage`；同步响应系统深浅色切换与减弱动画无障碍设置，并在窗口销毁时还原系统栏属性与注销命名监听。
-- **能力探测与优雅降级**：在 `ImmersiveMaterialStyle` 中先判断 `typeof deviceInfo.apiAvailable === 'function' && deviceInfo.apiAvailable('26.0.0')` 及 `uiMaterial.isImmersiveMaterialSupported()`，同时通过 `hdsMaterial.getSystemMaterialTypes()`（API 23+）探测设备实时支持等级；设备不支持或用户在 **外观 -> 沉浸光感与空间视觉** 关闭开关时，自动退回到 `BlurStyle.COMPONENT_THICK` / `COMPONENT_ULTRA_THICK` 与标准半透明玻璃层，窗口安全区避让与极性随系统深浅色切换继续生效。
+- **全屏沉浸窗口与多形态避让 (`WindowController`)**：在 `EntryAbility` 窗口加载后启用 `setWindowLayoutFullScreen(true)`，统一计算系统栏、手势导航条、屏幕挖孔（横竖屏/双挖孔）及悬浮窗/自由多窗右上角标题避让矩形 (`getTitleButtonRect()`，`vp`)，并将 `windowTopInsetVp`、`windowBottomInsetVp`、`windowTitleRightAvoidVp`、`windowFocused`、`windowFocusChangeReason` 与 `reduceMotionEnabled` 等发布至 `AppStorage`；同步响应系统深浅色切换、窗口焦点变化（API 26.0.1+）与减弱动画无障碍设置，并在窗口销毁时还原系统栏属性与注销命名监听。
+- **能力探测与优雅降级**：在 `ImmersiveMaterialStyle` 中先判断 `typeof deviceInfo.apiAvailable === 'function' && deviceInfo.apiAvailable('26.0.0')`（以及针对 API 26.0.1 特性的 `deviceInfo.apiAvailable('26.0.1')`）与 `uiMaterial.isImmersiveMaterialSupported()`，并通过 `runtimeApiVersionLabel()` 展示实时语义化 API 版本、通过 `hdsMaterial.getSystemMaterialTypes()`（API 23+）探测设备实时支持等级；设备不支持或用户在 **外观 -> 沉浸光感与空间视觉** 关闭开关时，自动退回到 `BlurStyle.COMPONENT_THICK` / `COMPONENT_ULTRA_THICK` 与标准半透明玻璃层，窗口安全区避让与极性随系统深浅色切换继续生效。
+- **API 26.0.1 增量能力与受限权限安全探测**：在兼容 26.0.0 的前提下分层接入 `BackgroundTasksKit` (`startContinuousTask` / `updateDataTransferProgress`)、ArkWeb 白屏监听归因 (`enableBlankScreenMonitor` / `onMonitoredBlankScreen`)、`Navigation.configuration({ recyclePagesOnLowMemory: true })` / `preloadPath`、`LazyForEach` 增量数据同步 (`ChatMessageDataSource` + `onDataReloaded(true)`)、TaskPool + `JSON.parseSendable` 异步备份解析、`DialogPresenter`、`SheetTitleBarHoverMode`、`AudioSessionScene.AUDIO_SESSION_SCENE_VOICE_MESSAGE`、原生 `PDFKit` 附件预览 (`PdfView` + `HighlightRect`)、`HdsColorPicker` 可视化取色、`PickerColorMode`、`StartOptions.preferDefaultBrowser` 及 `RuntimeDiagnostics`（`hidebug.getAppRunningUniqueId`、`deviceInfo.kernelVersion`、`hiAppEvent.registerExternalLogManager`）；针对 `EXEC_CLI_TOOL` / `UPDATE_SCOPE_FONT` / `WINDOW_TOPMOST` 等受限或 ACL 权限能力仅在「系统探测」页签内执行只读 `canIUse` 与 `checkAccessTokenSync` 探测，不在 `module.json5` 中越权声明。
 
 ---
 
@@ -89,11 +92,12 @@
 
 ## 从源码构建与单元测试
 
-工程的目标 SDK 和最低兼容 SDK 均为 HarmonyOS `26.0.0`（API 26），支持 `phone` 与 `tablet`。
+ArkTS 工程位于 [`kelivo-ArkTS/`](kelivo-ArkTS/)，其 `targetSdkVersion` 与 `modelVersion` 为 HarmonyOS `26.0.1`（`compatibleSdkVersion` 保持 `26.0.0` 以兼容 26.0.0 设备），支持 `phone`、`tablet` 与 `2in1`。
 
 在 macOS 默认 DevEco Studio 安装目录下执行：
 
 ```sh
+cd kelivo-ArkTS
 studio=/Applications/DevEco-Studio.app/Contents
 export JAVA_HOME="$studio/jbr/Contents/Home"
 export DEVECO_SDK_HOME="$studio/sdk"
@@ -101,6 +105,9 @@ export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$PATH"
 
 # 构建 HAP 调试包
 "$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default assembleHap --no-daemon
+
+# 构建 Release HAP 包（产物位于 entry/build/default/outputs/default/）
+"$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default -p buildMode=release assembleHap --no-daemon
 
 # 运行本地 ArkTS 单元测试 (entry/src/test/LocalUnit.test.ets)
 "$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default test --no-daemon
@@ -112,12 +119,14 @@ export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$PATH"
 
 | 路径 | 说明 |
 | :--- | :--- |
-| [`AppScope/`](AppScope/) | 应用级配置、包标识与全局静态资源 |
-| [`entry/src/main/ets/entryability/`](entry/src/main/ets/entryability/) | Stage 模型入口 `EntryAbility` 与全屏沉浸窗口生命周期管理 |
-| [`entry/src/main/ets/pages/Index.ets`](entry/src/main/ets/pages/Index.ets) | 主对话工作台、平板三栏分栏与导航入口 |
-| [`entry/src/main/ets/components/`](entry/src/main/ets/components/) | ArkUI 富文本 Markdown、`kelivo-ui` GenUI 组件、审批卡片与多标签浏览器视图 |
-| [`entry/src/main/ets/core/`](entry/src/main/ets/core/) | 多协议模型客户端、MCP/沙箱/浏览器工具循环、SQLite 数据库、长期记忆、WebDAV/S3 加密备份与沉浸光感窗口控制器 |
-| [`entry/src/test/`](entry/src/test/) | 本地 ArkTS 单元测试（`LocalUnit.test.ets`） |
+| [`kelivo-ArkTS/`](kelivo-ArkTS/) | **HarmonyOS NEXT 原生 ArkTS 工程（主推版本）** |
+| [`kelivo-ArkTS/AppScope/`](kelivo-ArkTS/AppScope/) | 应用级配置、包标识与全局静态资源 |
+| [`kelivo-ArkTS/entry/src/main/ets/entryability/`](kelivo-ArkTS/entry/src/main/ets/entryability/) | Stage 模型入口 `EntryAbility` 与全屏沉浸窗口生命周期管理 |
+| [`kelivo-ArkTS/entry/src/main/ets/pages/Index.ets`](kelivo-ArkTS/entry/src/main/ets/pages/Index.ets) | 主对话工作台、平板三栏分栏与导航入口 |
+| [`kelivo-ArkTS/entry/src/main/ets/components/`](kelivo-ArkTS/entry/src/main/ets/components/) | ArkUI 富文本 Markdown、`kelivo-ui` GenUI 组件、审批卡片、PDF 预览与多标签浏览器视图 |
+| [`kelivo-ArkTS/entry/src/main/ets/core/`](kelivo-ArkTS/entry/src/main/ets/core/) | 多协议模型客户端、MCP/沙箱/浏览器工具循环、SQLite 数据库、长期记忆、WebDAV/S3 加密备份、API 26.0.1 能力探测与沉浸光感窗口控制器 |
+| [`kelivo-ArkTS/entry/src/test/`](kelivo-ArkTS/entry/src/test/) | 本地 ArkTS 单元测试（`LocalUnit.test.ets`） |
+| [`lib/`](lib/) · [`ohos/`](ohos/) · [`assets/`](assets/) · [`pubspec.yaml`](pubspec.yaml) | Flutter OpenHarmony 移植版源码与资源（参见 [README_ZH_CN.md](README_ZH_CN.md)） |
 
 ---
 

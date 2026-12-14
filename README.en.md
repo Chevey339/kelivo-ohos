@@ -1,20 +1,20 @@
 <p align="center">
-  <img src="./docs/banner.png" alt="Kelivo-ArkTS" width="100%" />
+  <img src="./kelivo-ArkTS/docs/banner.png" alt="Kelivo-ArkTS" width="100%" />
 </p>
 
 <h1 align="center">Kelivo-ArkTS</h1>
 
 <p align="center">
-  <strong>Native ArkTS Multi-Model AI Chat, MCP &amp; Agent Automation Workbench for HarmonyOS NEXT (API 26)</strong>
+  <strong>Native ArkTS Multi-Model AI Chat, MCP &amp; Agent Automation Workbench for HarmonyOS NEXT (API 26.0.1) — with Flutter OpenHarmony source at repository root</strong>
 </p>
 
 <p align="center">
-  <a href="./README.md">简体中文</a> · <strong>English</strong>
+  <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./kelivo-ArkTS/README.en.md">ArkTS Subdirectory README</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/peryixing-lab/Kelivo-ArkTS/tree/kelivo-ArkTS"><img src="https://img.shields.io/badge/Branch-kelivo--ArkTS-7C3AED?style=flat-square" alt="kelivo-ArkTS Branch" /></a>
-  <img src="https://img.shields.io/badge/HarmonyOS-NEXT%20API%2026%20%C2%B7%20ArkTS-111111?style=flat-square" alt="HarmonyOS NEXT API 26 ArkTS" />
+  <img src="https://img.shields.io/badge/HarmonyOS-NEXT%20API%2026.0.1%20%C2%B7%20ArkTS-111111?style=flat-square" alt="HarmonyOS NEXT API 26.0.1 ArkTS" />
   <img src="https://img.shields.io/badge/Features-MCP%20%C2%B7%20Sandbox%20%C2%B7%2026%20Search-9333EA?style=flat-square" alt="MCP Sandbox 26 Search" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=flat-square" alt="AGPL-3.0 License" /></a>
 </p>
@@ -29,7 +29,7 @@
 
 ---
 
-> Want a desktop-grade multi-model AI workbench on a pure HarmonyOS phone or tablet — supporting OpenAI / Anthropic / Gemini / ChatGPT subscriptions and multi-key rotation, bundled with an MCP toolchain, local sandbox file access, a multi-tab built-in browser, and a 960vp three-column tablet layout, all without any cross-platform wrapper?
+> Want a desktop-grade multi-model AI workbench on a pure HarmonyOS phone, tablet, or 2in1 device — supporting OpenAI / Anthropic / Gemini / ChatGPT subscriptions and multi-key rotation, bundled with an MCP toolchain, local sandbox file access, a multi-tab built-in browser, and a 960vp three-column tablet layout, all without any cross-platform wrapper?
 
 When looking for a full-featured AI client on HarmonyOS NEXT, users typically run into several real-world roadblocks:
 
@@ -37,7 +37,9 @@ When looking for a full-featured AI client on HarmonyOS NEXT, users typically ru
 - Most mobile chat apps stop at basic messaging, lacking approvable multi-turn MCP tool loops, isolated file workspaces, 26 web search adapters, and interactive GenUI rendering;
 - Migrating chat history, assistant configs, and encrypted cloud backups from other ecosystems (Flutter Kelivo / Cherry Studio / Chatbox) often suffers from incomplete format alignment and lossy imports.
 
-**`Kelivo-ArkTS`** is rebuilt natively from the ground up on **HarmonyOS NEXT (API 26 · Stage Model · Pure ArkTS / ArkUI)**, fully aligning interaction flows, protocol capabilities, and data formats with upstream [Chevey339/kelivo](https://github.com/Chevey339/kelivo), while deeply integrating the system security sandbox, Asset Store, RelationalStore SQLite, an 8-tab ArkWeb browser, and HarmonyOS immersive light window adaptation.
+This repository contains two editions:
+- **[`kelivo-ArkTS/`](kelivo-ArkTS/) (Primary)**: Rebuilt natively from the ground up on **HarmonyOS NEXT (API 26.0.1 · compatible with 26.0.0 · Stage Model · Pure ArkTS / ArkUI)**, fully aligning interaction flows, protocol capabilities, and data formats with upstream [Chevey339/kelivo](https://github.com/Chevey339/kelivo), while deeply integrating the system security sandbox, Asset Store, RelationalStore SQLite, an 8-tab ArkWeb browser, and HarmonyOS immersive light window adaptation.
+- **Repository Root (`lib/`, `ohos/`, `assets/`, `pubspec.yaml`)**: Flutter OpenHarmony port source code kept alongside for reference (see [README_ZH_CN.md](README_ZH_CN.md)).
 
 ---
 
@@ -72,10 +74,11 @@ When looking for a full-featured AI client on HarmonyOS NEXT, users typically ru
 - **Full Sync, Backup & Third-Party Migration**: WebDAV and S3 (AWS SigV4) cloud backup, AES-256-GCM + PBKDF2-SHA256 encryption, selective backup scopes, local snapshots (automatic safety snapshot before restore), and importers for all Flutter Kelivo versions, Cherry Studio, and Chatbox.
 - **Analytics, Diagnostics, Scheduled Tasks & System Integration**: 91-day token heatmap, 14-day distribution bar chart, model/assistant leaderboards; HTTP and context capture logs, sandbox storage analyzer and cleanup, tool schema description overrides; automated scheduled tasks with missed-run catch-up on launch; bilingual translation panel; 6 dual-mode color palettes, bubble styles, wallpapers, font scaling, and **6 languages (简体中文 / 繁體中文 / English / 한국어 / Русский / Türkçe)**; haptic feedback, keep-screen-awake, completion notifications, and system share-text intake.
 
-### 5. HarmonyOS Immersive Light & Full-Screen Window Adaptation
+### 5. HarmonyOS Immersive Light, Full-Screen Window & API 26.0.1 Adaptation
 - **Global Material Architecture (`ohos.arkui.UIMaterial.state = "enable"`)**: The main chat page uses `WithTheme` + `Navigation` (`BarStyle.STACK` + `ScrollEffectType.GRADUAL_BLUR`) for seamless vertical gradual blur between the title bar and message list; circular header buttons use `ButtonType.Circle` + `ButtonStyleMode.TEXTUAL` + `ImmersiveMaterial` (`ULTRA_THIN` / `colorInvert`), attached strictly within officially supported scopes such as the `Navigation` title bar, popup menus (`bindMenu`), `promptAction.showToast`, `bindSheet` (switching between system materials and fallback blur based on device capability), and `Toggle`/`Slider` controls to prevent out-of-scope deactivation.
-- **Full-Screen Immersive Window & Multi-Form Avoidance (`WindowController`)**: Enables `setWindowLayoutFullScreen(true)` after window load in `EntryAbility`, uniformly calculates system bars, gesture navigation bar, display cutouts (portrait/landscape/dual cutouts), and top-right caption-button avoidance rects for floating/freeform windows (`getTitleButtonRect()`, `vp`), publishing `windowTopInsetVp`, `windowBottomInsetVp`, `windowTitleRightAvoidVp`, `reduceMotionEnabled`, etc. to `AppStorage`; responds dynamically to system light/dark mode and Reduce Motion accessibility settings, and restores system bar properties and unregisters named listeners on window destruction.
-- **Capability Probing & Graceful Degradation**: `ImmersiveMaterialStyle` checks `typeof deviceInfo.apiAvailable === 'function' && deviceInfo.apiAvailable('26.0.0')` and `uiMaterial.isImmersiveMaterialSupported()`, while probing real-time device tier via `hdsMaterial.getSystemMaterialTypes()` (API 23+); when unsupported by the device or toggled off by the user under **Appearance -> Immersive Light & Spatial Visuals**, it automatically falls back to `BlurStyle.COMPONENT_THICK` / `COMPONENT_ULTRA_THICK` and standard translucent glass layers while preserving safe-area avoidance and system light/dark polarity switching.
+- **Full-Screen Immersive Window & Multi-Form Avoidance (`WindowController`)**: Enables `setWindowLayoutFullScreen(true)` after window load in `EntryAbility`, uniformly calculates system bars, gesture navigation bar, display cutouts (portrait/landscape/dual cutouts), and top-right caption-button avoidance rects for floating/freeform windows (`getTitleButtonRect()`, `vp`), publishing `windowTopInsetVp`, `windowBottomInsetVp`, `windowTitleRightAvoidVp`, `windowFocused`, `windowFocusChangeReason`, and `reduceMotionEnabled` to `AppStorage`; responds dynamically to system light/dark mode, window focus changes (API 26.0.1+), and Reduce Motion accessibility settings, and restores system bar properties and unregisters named listeners on window destruction.
+- **Capability Probing & Graceful Degradation**: `ImmersiveMaterialStyle` checks `typeof deviceInfo.apiAvailable === 'function' && deviceInfo.apiAvailable('26.0.0')` (as well as `deviceInfo.apiAvailable('26.0.1')` for API 26.0.1 features) and `uiMaterial.isImmersiveMaterialSupported()`, exposing live semantic API version via `runtimeApiVersionLabel()` and probing real-time device tier via `hdsMaterial.getSystemMaterialTypes()` (API 23+); when unsupported by the device or toggled off by the user under **Appearance -> Immersive Light & Spatial Visuals**, it automatically falls back to `BlurStyle.COMPONENT_THICK` / `COMPONENT_ULTRA_THICK` and standard translucent glass layers while preserving safe-area avoidance and system light/dark polarity switching.
+- **API 26.0.1 Incremental Capabilities & Safe Restricted-Permission Probing**: While keeping 26.0.0 compatibility, incrementally integrates `BackgroundTasksKit` (`startContinuousTask` / `updateDataTransferProgress`), ArkWeb blank-screen monitoring (`enableBlankScreenMonitor` / `onMonitoredBlankScreen`), `Navigation.configuration({ recyclePagesOnLowMemory: true })` / `preloadPath`, incremental `LazyForEach` message syncing (`ChatMessageDataSource` + `onDataReloaded(true)`), TaskPool + `JSON.parseSendable` async backup parsing, `DialogPresenter`, `SheetTitleBarHoverMode`, `AudioSessionScene.AUDIO_SESSION_SCENE_VOICE_MESSAGE`, native `PDFKit` attachment preview (`PdfView` + `HighlightRect`), `HdsColorPicker`, `PickerColorMode`, `StartOptions.preferDefaultBrowser`, and `RuntimeDiagnostics` (`hidebug.getAppRunningUniqueId`, `deviceInfo.kernelVersion`, `hiAppEvent.registerExternalLogManager`). Restricted/ACL capabilities (`EXEC_CLI_TOOL` / `UPDATE_SCOPE_FONT` / `WINDOW_TOPMOST`) are probed read-only via `canIUse` and `checkAccessTokenSync` inside Diagnostics without over-requesting permissions in `module.json5`.
 
 ---
 
@@ -89,11 +92,12 @@ Constrained by HarmonyOS NEXT security boundaries, the app never directly access
 
 ## Building from Source & Unit Tests
 
-Both the target SDK and minimum compatible SDK are HarmonyOS `26.0.0` (API 26), supporting `phone` and `tablet`.
+The native ArkTS project resides in [`kelivo-ArkTS/`](kelivo-ArkTS/), with `targetSdkVersion` and `modelVersion` set to HarmonyOS `26.0.1` (`compatibleSdkVersion` stays at `26.0.0` for 26.0.0 compatibility), supporting `phone`, `tablet`, and `2in1`.
 
 Run from the default macOS DevEco Studio installation path:
 
 ```sh
+cd kelivo-ArkTS
 studio=/Applications/DevEco-Studio.app/Contents
 export JAVA_HOME="$studio/jbr/Contents/Home"
 export DEVECO_SDK_HOME="$studio/sdk"
@@ -101,6 +105,9 @@ export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$PATH"
 
 # Build debug HAP package
 "$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default assembleHap --no-daemon
+
+# Build release HAP package (output under entry/build/default/outputs/default/)
+"$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default -p buildMode=release assembleHap --no-daemon
 
 # Run local ArkTS unit tests (entry/src/test/LocalUnit.test.ets)
 "$studio/tools/hvigor/bin/hvigorw" --mode module -p product=default -p module=entry@default test --no-daemon
@@ -112,12 +119,14 @@ export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$PATH"
 
 | Path | Description |
 | :--- | :--- |
-| [`AppScope/`](AppScope/) | App-level configuration, bundle identifier, and global static resources |
-| [`entry/src/main/ets/entryability/`](entry/src/main/ets/entryability/) | Stage model entry `EntryAbility` and full-screen immersive window lifecycle management |
-| [`entry/src/main/ets/pages/Index.ets`](entry/src/main/ets/pages/Index.ets) | Main chat workbench, three-column tablet split view, and navigation entry |
-| [`entry/src/main/ets/components/`](entry/src/main/ets/components/) | Rich-text ArkUI Markdown, `kelivo-ui` GenUI components, approval cards, and multi-tab browser view |
-| [`entry/src/main/ets/core/`](entry/src/main/ets/core/) | Multi-protocol model clients, MCP/sandbox/browser tool loops, SQLite database, long-term memory, WebDAV/S3 encrypted backup, and immersive light window controller |
-| [`entry/src/test/`](entry/src/test/) | Local ArkTS unit tests (`LocalUnit.test.ets`) |
+| [`kelivo-ArkTS/`](kelivo-ArkTS/) | **Native HarmonyOS NEXT ArkTS project (Primary edition)** |
+| [`kelivo-ArkTS/AppScope/`](kelivo-ArkTS/AppScope/) | App-level configuration, bundle identifier, and global static resources |
+| [`kelivo-ArkTS/entry/src/main/ets/entryability/`](kelivo-ArkTS/entry/src/main/ets/entryability/) | Stage model entry `EntryAbility` and full-screen immersive window lifecycle management |
+| [`kelivo-ArkTS/entry/src/main/ets/pages/Index.ets`](kelivo-ArkTS/entry/src/main/ets/pages/Index.ets) | Main chat workbench, three-column tablet split view, and navigation entry |
+| [`kelivo-ArkTS/entry/src/main/ets/components/`](kelivo-ArkTS/entry/src/main/ets/components/) | Rich-text ArkUI Markdown, `kelivo-ui` GenUI components, approval cards, PDF preview, and multi-tab browser view |
+| [`kelivo-ArkTS/entry/src/main/ets/core/`](kelivo-ArkTS/entry/src/main/ets/core/) | Multi-protocol model clients, MCP/sandbox/browser tool loops, SQLite database, long-term memory, WebDAV/S3 encrypted backup, API 26.0.1 capability probing, and immersive light window controller |
+| [`kelivo-ArkTS/entry/src/test/`](kelivo-ArkTS/entry/src/test/) | Local ArkTS unit tests (`LocalUnit.test.ets`) |
+| [`lib/`](lib/) · [`ohos/`](ohos/) · [`assets/`](assets/) · [`pubspec.yaml`](pubspec.yaml) | Flutter OpenHarmony port source code & assets (see [README_ZH_CN.md](README_ZH_CN.md)) |
 
 ---
 

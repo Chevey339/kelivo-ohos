@@ -1,62 +1,48 @@
-# DevEco Studio and build output
-node_modules/
-oh_modules/
-build/
-.hvigor/
-.idea/
-.preview/
-.cxx/
-.test/
-.appanalyzer/
-/.clangd
-/.clang-format
-/.clang-tidy
-*.hap
-*.hsp
-*.hqf
-*.app
+# Miscellaneous
+*.class
 *.log
+*.pyc
+*.swp
 .DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+flutter_packages/
+mcp_client/
 
-# Local settings and signing material
-local.properties
-build-profile.local.json5
-.ohos/
-.env
-.env.*
-!.env.example
-*.p12
-*.pfx
-*.jks
-*.keystore
-*.csr
-*.cer
-*.p7b
-*.pem
-*.key
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
 
-# AI coding tools and their local artifacts
-.agents/
-.ai/
-.aider*
-.claude/
-.codex/
-.continue/
-.cursor/
-.cursorignore
-.cursorrules
-.deveco-code/
-.gemini/
-.opencode/
-.roo/
-.roomodes
-.windsurf/
-.windsurfrules
-AGENTS.md
-CLAUDE.md
-GEMINI.md
-copilot-instructions.md
-/.github/instructions/
-/.github/prompts/
-/ai-artifacts/
-/ai-output/
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
