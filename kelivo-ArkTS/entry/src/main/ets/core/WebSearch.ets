@@ -273,6 +273,7 @@ function parseWebFetchUrlParts(rawUrl: string): ParsedFetchUrlParts {
   }
 
   let host = '';
+  let hasPort = false;
   let portText = '';
   if (authority.startsWith('[')) {
     const closeIdx = authority.indexOf(']');
@@ -285,12 +286,14 @@ function parseWebFetchUrlParts(rawUrl: string): ParsedFetchUrlParts {
       if (!rest.startsWith(':')) {
         throw new Error('网页地址端口格式无效。');
       }
+      hasPort = true;
       portText = rest.slice(1);
     }
   } else {
     const colonIdx = authority.lastIndexOf(':');
     if (colonIdx >= 0) {
       host = authority.slice(0, colonIdx);
+      hasPort = true;
       portText = authority.slice(colonIdx + 1);
     } else {
       host = authority;
@@ -300,7 +303,7 @@ function parseWebFetchUrlParts(rawUrl: string): ParsedFetchUrlParts {
   if (!host) {
     throw new Error('网页地址缺少有效主机名。');
   }
-  if (portText.length > 0) {
+  if (hasPort) {
     if (!/^\d+$/.test(portText)) {
       throw new Error('网页地址端口格式无效。');
     }
@@ -402,24 +405,61 @@ function isRedirectStatus(code: number): boolean {
   return code === 301 || code === 302 || code === 303 || code === 307 || code === 308;
 }
 
-async function assertHostResolvesPublic(host: string, targetUrl: string): Promise<void> {
+function isCanonicalIpLiteral(hostRaw: string): boolean {
+  const trimmed = (hostRaw || '').trim().toLowerCase();
+  const bare = (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  if (!bare) return false;
+  if (bare.includes(':')) {
+    return parseIpv6Groups(bare) !== undefined;
+  }
+  if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(bare)) {
+    return false;
+  }
+  const parts = bare.split('.');
+  for (let i = 0; i < parts.length; i++) {
+    const n = parseInt(parts[i], 10);
+    if (!Number.isFinite(n) || n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+export function assertProxyModeFetchAllowed(host: string, targetUrl: string): void {
   const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  if (bare.includes(':') || isNumericIpv4Candidate(bare.replace(/\.+$/, ''))) {
+  if (isCanonicalIpLiteral(bare)) {
     return;
   }
-  // In proxy-only environments, DNS resolution happens on the proxy server.
+  // When a global HTTP/SOCKS5 proxy routes this URL, the proxy resolves DNS on its own network.
+  // Reject unverified hostnames in proxy mode so a public-looking hostname cannot reach proxy-side private services.
   if (resolveEffectiveProxy(undefined, undefined, targetUrl) !== undefined) {
+    throw new Error(
+      '出于安全限制，启用全局代理时无法校验代理端域名解析目标，已拦截未验证域名抓取: ' +
+      bare +
+      '（仅允许公网 IP 字面量或已加入代理 bypass 直连列表的域名）'
+    );
+  }
+}
+
+async function assertHostResolvesPublic(host: string, targetUrl: string): Promise<void> {
+  assertProxyModeFetchAllowed(host, targetUrl);
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (bare.includes(':') || isNumericIpv4Candidate(bare.replace(/\.+$/, ''))) {
     return;
   }
   let addresses: connection.NetAddress[] = [];
   try {
     addresses = await connection.getAddressesByName(bare);
-  } catch (_) {
-    return;
+  } catch (err) {
+    const msg = (err as Error)?.message || String(err);
+    throw new Error('域名解析校验失败，已取消抓取: ' + bare + ' (' + msg + ')');
+  }
+  if (!addresses || addresses.length === 0) {
+    throw new Error('未解析到目标域名的有效公网地址，已取消抓取: ' + bare);
   }
   for (let i = 0; i < addresses.length; i++) {
     const ip = addresses[i]?.address || '';
-    if (ip && isBlockedFetchHost(ip)) {
+    if (!ip || isBlockedFetchHost(ip)) {
       throw new Error('出于安全限制，目标域名解析到了本机或内网地址: ' + bare);
     }
   }
@@ -441,6 +481,9 @@ export function buildSearchHttpOptions(spec: SearchWireRequest): http.HttpReques
 }
 
 export function buildWebFetchHttpOptions(cleanUrl: string): http.HttpRequestOptions {
+  const validatedUrl = validateWebFetchUrl(cleanUrl);
+  const parts = parseWebFetchUrlParts(validatedUrl);
+  assertProxyModeFetchAllowed(parts.host, validatedUrl);
   const opts: http.HttpRequestOptions = {
     method: http.RequestMethod.GET,
     header: {
@@ -453,7 +496,7 @@ export function buildWebFetchHttpOptions(cleanUrl: string): http.HttpRequestOpti
     connectTimeout: 12000,
     maxRedirects: 0
   };
-  applyProxyToHttpOptions(opts, cleanUrl);
+  applyProxyToHttpOptions(opts, validatedUrl);
   return opts;
 }
 

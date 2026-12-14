@@ -257,6 +257,7 @@ import {
   serializeCustomThemeFromAccent
 } from '../main/ets/core/Api26Utils';
 import {
+  assertProxyModeFetchAllowed,
   buildSearchHttpOptions,
   buildWebFetchHttpOptions,
   isBlockedFetchHost,
@@ -3535,6 +3536,7 @@ export default function localUnitTest() {
         'http://metadata.google.internal/',
         'http://router/login',
         'http://public.com@127.0.0.1/secret',
+        'https://example.com:/empty-port',
         'file:///etc/passwd',
         'ftp://example.com/a.txt'
       ];
@@ -3595,11 +3597,36 @@ export default function localUnitTest() {
         expect(searchOpts.usingProxy !== undefined).assertTrue();
         expect(typeof searchOpts.usingProxy === 'object').assertTrue();
 
-        const fetchOpts = buildWebFetchHttpOptions('https://example.com/article?id=42');
-        expect(fetchOpts.maxRedirects).assertEqual(0);
-        expect(fetchOpts.usingProxy !== undefined).assertTrue();
+        // Under global proxy, unverified hostnames must be rejected for web_fetch (proxy-side DNS SSRF protection)
+        let proxiedHostRejected = false;
+        try {
+          buildWebFetchHttpOptions('https://example.com/article?id=42');
+        } catch (_) {
+          proxiedHostRejected = true;
+        }
+        expect(proxiedHostRejected).assertTrue();
 
+        // Non-canonical numeric IPv4 must also be rejected in proxy mode to prevent client/proxy parser differentials
+        let nonCanonicalIpRejected = false;
+        try {
+          assertProxyModeFetchAllowed('16843009', 'https://16843009/');
+        } catch (_) {
+          nonCanonicalIpRejected = true;
+        }
+        expect(nonCanonicalIpRejected).assertTrue();
+
+        // Verified canonical public IPv4/IPv6 literals are allowed through the global proxy
+        const fetchPublicIpOpts = buildWebFetchHttpOptions('https://1.1.1.1/dns-query?name=example.com');
+        expect(fetchPublicIpOpts.maxRedirects).assertEqual(0);
+        expect(fetchPublicIpOpts.usingProxy !== undefined).assertTrue();
+
+        const fetchPublicIpv6Opts = buildWebFetchHttpOptions('https://[2606:4700:4700::1111]/status');
+        expect(fetchPublicIpv6Opts.maxRedirects).assertEqual(0);
+        expect(fetchPublicIpv6Opts.usingProxy !== undefined).assertTrue();
+
+        // Bypassed hostnames go direct (no proxy) and are validated via local DNS
         const bypassedOpts = buildWebFetchHttpOptions('https://bypass.example.com/doc?p=1');
+        expect(bypassedOpts.maxRedirects).assertEqual(0);
         expect(bypassedOpts.usingProxy === undefined).assertTrue();
 
         setGlobalHttpProxy({
@@ -3610,6 +3637,14 @@ export default function localUnitTest() {
         }, '');
         const socksSearchOpts = buildSearchHttpOptions(spec);
         expect(socksSearchOpts.usingSocks5Proxy !== undefined).assertTrue();
+
+        let socksProxiedHostRejected = false;
+        try {
+          buildWebFetchHttpOptions('https://internal-via-socks.example.com/secret');
+        } catch (_) {
+          socksProxiedHostRejected = true;
+        }
+        expect(socksProxiedHostRejected).assertTrue();
       } finally {
         setGlobalHttpProxy(undefined, '');
       }
