@@ -13,6 +13,7 @@ import {
   TokenUsage,
   UsageStatRow,
   Workspace,
+  attachmentRequiresOffload,
   defaultAppearance,
   defaultGenerationParams,
   defaultInstructionCards,
@@ -21,6 +22,7 @@ import {
   defaultSearchServices,
   defaultSystemSettings,
   initialWorkspace,
+  isPdfBinaryAttachment,
   mumuApiPreset,
   normalizeBackupConfig,
   normalizeInstructionCards,
@@ -241,6 +243,42 @@ export class KelivoDatabase {
 
   private async offloadAttachment(att: Attachment): Promise<Attachment> {
     if (!att.data) return att;
+    if (isPdfBinaryAttachment(att)) {
+      if (att.textFilePath) {
+        att.data = '';
+        return att;
+      }
+      if (att.data.length < 32 * 1024) {
+        return att;
+      }
+      try {
+        const id = att.id || util.generateRandomUUID(true);
+        const textBytes = util.TextEncoder.create().encodeInto(att.data);
+        const savedTextPath = await saveAttachmentToSandbox(
+          this.context.filesDir,
+          id + '_text',
+          att.name + '.txt',
+          'text/plain',
+          textBytes,
+          'text'
+        );
+        att.id = id;
+        att.textFilePath = savedTextPath;
+        att.data = '';
+        return {
+          id,
+          name: att.name,
+          mime: att.mime,
+          data: '',
+          filePath: att.filePath,
+          textFilePath: savedTextPath,
+          sizeBytes: att.sizeBytes,
+          kind: att.kind || 'pdf'
+        };
+      } catch (_) {
+        return att;
+      }
+    }
     if (att.filePath) {
       att.data = '';
       return att;
@@ -273,10 +311,7 @@ export class KelivoDatabase {
   }
 
   private attachmentNeedsOffload(att?: Attachment): boolean {
-    if (!att || !att.data) return false;
-    if (att.filePath) return att.data.length > 0;
-    const isBinary = att.mime.startsWith('image/') || att.mime.startsWith('audio/');
-    return isBinary || att.data.length >= 32 * 1024;
+    return attachmentRequiresOffload(att);
   }
 
   private messageHasOffloadableMedia(m: ChatMessage): boolean {

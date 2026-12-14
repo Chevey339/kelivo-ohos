@@ -26,15 +26,18 @@ import {
   UserProfileField,
   UsageStatRow,
   WorldBook,
+  attachmentRequiresOffload,
   cloneModelSpec,
   defaultAppearance,
   defaultChatItemDisplay,
   defaultGenerationParams,
   defaultModelSpec,
+  deepCloneAttachment,
   deepCloneMessages,
   estimateTokens,
   initialWorkspace,
   isOpenCodeGoEndpoint,
+  isPdfBinaryAttachment,
   isProviderConfigured,
   messageText,
   mumuApiPreset,
@@ -45,8 +48,10 @@ import {
   openCodeGoSessionId,
   preset,
   resolveActiveModel,
+  resolveAttachmentHydrationMode,
   resolveEffectiveApiKey,
   seanAiPreset,
+  selectCompressedImageResult,
   xinyunPreset
 } from '../main/ets/core/Models';
 import {
@@ -251,6 +256,13 @@ import {
   planChatMessageSync,
   serializeCustomThemeFromAccent
 } from '../main/ets/core/Api26Utils';
+import {
+  buildSearchHttpOptions,
+  buildWebFetchHttpOptions,
+  isBlockedFetchHost,
+  resolveRedirectUrl,
+  validateWebFetchUrl
+} from '../main/ets/core/WebSearch';
 
 const user: ChatMessage = {
   id: 'question',
@@ -3403,6 +3415,204 @@ export default function localUnitTest() {
         { id: 'other2', signature: 's2' }
       ]);
       expect(switched.kind).assertEqual('reload');
+    });
+
+    it('codex_review_pdf_offload_and_hydration_modes', 0, () => {
+      const smallPdfNoTextPath: Attachment = {
+        id: 'pdf-1',
+        name: 'report.pdf',
+        mime: 'text/plain',
+        data: 'Extracted PDF summary text',
+        filePath: '/sandbox/attachments/pdf-1.pdf',
+        kind: 'pdf'
+      };
+      expect(isPdfBinaryAttachment(smallPdfNoTextPath)).assertTrue();
+      // Must NOT clear extracted text when no textFilePath exists and text is small
+      expect(attachmentRequiresOffload(smallPdfNoTextPath)).assertFalse();
+      expect(resolveAttachmentHydrationMode(smallPdfNoTextPath)).assertEqual('inline');
+
+      const largePdfNoTextPath: Attachment = {
+        id: 'pdf-2',
+        name: 'manual.pdf',
+        mime: 'text/plain',
+        data: 'A'.repeat(40 * 1024),
+        filePath: '/sandbox/attachments/pdf-2.pdf',
+        kind: 'pdf'
+      };
+      expect(attachmentRequiresOffload(largePdfNoTextPath)).assertTrue();
+
+      const pdfWithTextPath: Attachment = {
+        id: 'pdf-3',
+        name: 'slides.pdf',
+        mime: 'text/plain',
+        data: 'Slide 1',
+        filePath: '/sandbox/attachments/pdf-3.pdf',
+        textFilePath: '/sandbox/attachments/pdf-3.txt',
+        kind: 'pdf'
+      };
+      expect(attachmentRequiresOffload(pdfWithTextPath)).assertTrue();
+      const cloned = deepCloneAttachment(pdfWithTextPath);
+      expect(cloned.textFilePath).assertEqual('/sandbox/attachments/pdf-3.txt');
+
+      const offloadedPdfWithText: Attachment = {
+        id: 'pdf-3',
+        name: 'slides.pdf',
+        mime: 'text/plain',
+        data: '',
+        filePath: '/sandbox/attachments/pdf-3.pdf',
+        textFilePath: '/sandbox/attachments/pdf-3.txt',
+        kind: 'pdf'
+      };
+      expect(resolveAttachmentHydrationMode(offloadedPdfWithText)).assertEqual('textFile');
+
+      // Legacy offloaded PDF without textFilePath must re-extract rather than UTF-8 decoding raw PDF bytes
+      const legacyOffloadedPdf: Attachment = {
+        id: 'pdf-4',
+        name: 'legacy.pdf',
+        mime: 'text/plain',
+        data: '',
+        filePath: '/sandbox/attachments/pdf-4.pdf',
+        kind: 'pdf'
+      };
+      expect(resolveAttachmentHydrationMode(legacyOffloadedPdf)).assertEqual('pdfExtract');
+    });
+
+    it('codex_review_compressed_png_mime_matches_packed_format', 0, () => {
+      const largePng = new Uint8Array(3 * 1024 * 1024 + 128);
+      const jpegOutLarger = new Uint8Array(3 * 1024 * 1024 + 256);
+      const forcedOver3MiB = selectCompressedImageResult(largePng, 'image/png', jpegOutLarger, 'image/jpeg');
+      expect(forcedOver3MiB.mime).assertEqual('image/jpeg');
+      expect(forcedOver3MiB.bytes).assertEqual(jpegOutLarger);
+
+      const mediumPng = new Uint8Array(2 * 1024 * 1024 + 64);
+      const smallerJpeg = new Uint8Array(800 * 1024);
+      const smallerResult = selectCompressedImageResult(mediumPng, 'image/png', smallerJpeg, 'image/jpeg');
+      expect(smallerResult.mime).assertEqual('image/jpeg');
+      expect(smallerResult.bytes).assertEqual(smallerJpeg);
+
+      const largerPacked = new Uint8Array(2 * 1024 * 1024 + 512);
+      const keptOriginal = selectCompressedImageResult(mediumPng, 'image/png', largerPacked, 'image/jpeg');
+      expect(keptOriginal.mime).assertEqual('image/png');
+      expect(keptOriginal.bytes).assertEqual(mediumPng);
+    });
+
+    it('codex_review_web_fetch_allows_query_and_blocks_ssrf_and_redirects', 0, () => {
+      expect(validateWebFetchUrl('https://example.com/search?q=arkts+26&page=2')).assertEqual(
+        'https://example.com/search?q=arkts+26&page=2'
+      );
+      expect(validateWebFetchUrl('https://docs.example.com:8443/api?lang=zh#install')).assertEqual(
+        'https://docs.example.com:8443/api?lang=zh'
+      );
+      expect(validateWebFetchUrl('https://1.1.1.1/dns-query?name=example.com')).assertEqual(
+        'https://1.1.1.1/dns-query?name=example.com'
+      );
+      expect(validateWebFetchUrl('https://[2606:4700:4700::1111]/status?ok=1')).assertEqual(
+        'https://[2606:4700:4700::1111]/status?ok=1'
+      );
+
+      const blockedUrls: string[] = [
+        'http://localhost/admin',
+        'http://localhost.:8080/health',
+        'http://sub.localhost/test',
+        'http://127.0.0.1:9000/',
+        'http://127.1/secret',
+        'http://2130706433/',
+        'http://0x7f000001/',
+        'http://0177.0.0.1/',
+        'http://10.0.0.5/internal',
+        'http://172.16.0.1/metrics',
+        'http://192.168.1.1/router',
+        'http://169.254.169.254/latest/meta-data/',
+        'http://100.64.0.10/',
+        'http://0.0.0.0/',
+        'http://[::1]:8080/',
+        'http://[::ffff:127.0.0.1]/',
+        'http://[::ffff:7f00:1]/',
+        'http://[fe80::1]/',
+        'http://[fd12:3456::1]/',
+        'http://printer.local/status',
+        'http://service.internal/v1',
+        'http://metadata.google.internal/',
+        'http://router/login',
+        'http://public.com@127.0.0.1/secret',
+        'file:///etc/passwd',
+        'ftp://example.com/a.txt'
+      ];
+      for (let i = 0; i < blockedUrls.length; i++) {
+        let threw = false;
+        try {
+          validateWebFetchUrl(blockedUrls[i]);
+        } catch (_) {
+          threw = true;
+        }
+        expect(threw).assertTrue();
+      }
+      expect(isBlockedFetchHost('172.32.0.1')).assertFalse();
+      expect(isBlockedFetchHost('example.com')).assertFalse();
+
+      // Redirect resolution & validation
+      expect(resolveRedirectUrl('https://example.com/docs/v1/intro?old=1', '../v2/guide?lang=zh#top')).assertEqual(
+        'https://example.com/docs/v2/guide?lang=zh#top'
+      );
+      expect(resolveRedirectUrl('https://example.com/search?page=1', '?page=2')).assertEqual(
+        'https://example.com/search?page=2'
+      );
+      const ssrfRedirect = resolveRedirectUrl('https://example.com/go', '//127.0.0.1:8080/admin');
+      let redirectBlocked = false;
+      try {
+        validateWebFetchUrl(ssrfRedirect);
+      } catch (_) {
+        redirectBlocked = true;
+      }
+      expect(redirectBlocked).assertTrue();
+    });
+
+    it('codex_review_global_proxy_applied_to_web_search_and_fetch', 0, () => {
+      try {
+        setGlobalHttpProxy({
+          enabled: true,
+          type: 'http',
+          host: '127.0.0.1',
+          port: 7890,
+          username: 'alice',
+          bypass: 'bypass.example.com'
+        }, 'secret-pass');
+
+        const svc: SearchServiceConfig = {
+          id: 'tavily-1',
+          kind: 'tavily',
+          name: 'Tavily',
+          endpoint: 'https://api.tavily.com/search',
+          apiKeys: [],
+          keyStrategy: 'round_robin',
+          maxResults: 5,
+          enabled: true,
+          mode: 'agent_tool',
+          webFetchEnabled: true
+        };
+        const spec = buildSearchRequestSpec(svc, 'tvly-test', 'harmonyos');
+        const searchOpts = buildSearchHttpOptions(spec);
+        expect(searchOpts.usingProxy !== undefined).assertTrue();
+        expect(typeof searchOpts.usingProxy === 'object').assertTrue();
+
+        const fetchOpts = buildWebFetchHttpOptions('https://example.com/article?id=42');
+        expect(fetchOpts.maxRedirects).assertEqual(0);
+        expect(fetchOpts.usingProxy !== undefined).assertTrue();
+
+        const bypassedOpts = buildWebFetchHttpOptions('https://bypass.example.com/doc?p=1');
+        expect(bypassedOpts.usingProxy === undefined).assertTrue();
+
+        setGlobalHttpProxy({
+          enabled: true,
+          type: 'socks5',
+          host: '127.0.0.1',
+          port: 1080
+        }, '');
+        const socksSearchOpts = buildSearchHttpOptions(spec);
+        expect(socksSearchOpts.usingSocks5Proxy !== undefined).assertTrue();
+      } finally {
+        setGlobalHttpProxy(undefined, '');
+      }
     });
   });
 }

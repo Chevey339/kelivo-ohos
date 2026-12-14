@@ -1,8 +1,461 @@
-import { http } from '@kit.NetworkKit';
-import { ApiKeyEntry, SearchConfig, SearchHit, SearchServiceConfig, checkEndpoint } from './Models';
+import { connection, http } from '@kit.NetworkKit';
+import { ApiKeyEntry, SearchConfig, SearchHit, SearchServiceConfig } from './Models';
+import { applyProxyToHttpOptions, resolveEffectiveProxy } from './ChatClient';
 import { selectApiKey, markKeyError, markKeySuccess } from './KeyPool';
-import { buildSearchRequestSpec, extractHtmlReadableText, parseSearchResponse } from './SearchAdapters';
+import {
+  SearchWireRequest,
+  buildSearchRequestSpec,
+  extractHtmlReadableText,
+  parseSearchResponse
+} from './SearchAdapters';
 import { readKey } from './Storage';
+
+const MAX_WEB_FETCH_REDIRECTS = 5;
+
+const BLOCKED_EXACT_HOSTS: string[] = [
+  'localhost',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata',
+  'metadata.google.internal',
+  'instance-data'
+];
+
+const BLOCKED_HOST_SUFFIXES: string[] = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.lan',
+  '.home.arpa',
+  '.localdomain',
+  '.intranet',
+  '.corp'
+];
+
+interface ParsedFetchUrlParts {
+  scheme: string;
+  authority: string;
+  host: string;
+  pathAndQuery: string;
+}
+
+function parseIpv4Part(part: string): number {
+  if (!part) return -1;
+  if (/^0x[0-9a-f]+$/i.test(part)) {
+    const val = parseInt(part.slice(2), 16);
+    return Number.isFinite(val) && val >= 0 ? val : -1;
+  }
+  if (/^0[0-7]+$/.test(part)) {
+    const val = parseInt(part.slice(1), 8);
+    return Number.isFinite(val) && val >= 0 ? val : -1;
+  }
+  if (/^[0-9]+$/.test(part)) {
+    if (part.length > 1 && part.startsWith('0')) {
+      // Invalid octal digits like "08" or "09"
+      return -1;
+    }
+    const val = parseInt(part, 10);
+    return Number.isFinite(val) && val >= 0 ? val : -1;
+  }
+  return -1;
+}
+
+function isNumericIpv4Candidate(host: string): boolean {
+  if (!host) return false;
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return false;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || !/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(p)) return false;
+  }
+  return true;
+}
+
+function parseIpv4ToUint32(host: string): number | undefined {
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return undefined;
+  const nums: number[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const val = parseIpv4Part(parts[i]);
+    if (val < 0) return undefined;
+    nums.push(val);
+  }
+  for (let i = 0; i < nums.length - 1; i++) {
+    if (nums[i] > 255) return undefined;
+  }
+  const lastLimit = Math.pow(256, 5 - nums.length) - 1;
+  const last = nums[nums.length - 1];
+  if (last > lastLimit) return undefined;
+  let ip = last;
+  for (let i = 0; i < nums.length - 1; i++) {
+    ip += nums[i] * Math.pow(256, 3 - i);
+  }
+  return ip >>> 0;
+}
+
+function isPrivateIpv4Uint32(ip: number): boolean {
+  const a = (ip >>> 24) & 0xff;
+  const b = (ip >>> 16) & 0xff;
+  const c = (ip >>> 8) & 0xff;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function parseIpv6Groups(raw: string): number[] | undefined {
+  let clean = raw.trim().toLowerCase();
+  if (clean.startsWith('[') && clean.endsWith(']')) {
+    clean = clean.slice(1, -1);
+  }
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx >= 0) {
+    clean = clean.slice(0, zoneIdx);
+  }
+  if (!clean || !clean.includes(':')) return undefined;
+
+  let working = clean;
+  if (working.includes('.')) {
+    const lastColon = working.lastIndexOf(':');
+    if (lastColon < 0) return undefined;
+    const v4Text = working.slice(lastColon + 1);
+    const v4 = parseIpv4ToUint32(v4Text);
+    if (v4 === undefined) return undefined;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    working = working.slice(0, lastColon + 1) + hi + ':' + lo;
+  }
+
+  const dblIdx = working.indexOf('::');
+  if (dblIdx >= 0 && working.indexOf('::', dblIdx + 2) >= 0) {
+    return undefined;
+  }
+
+  const leftRaw = dblIdx >= 0 ? working.slice(0, dblIdx) : working;
+  const rightRaw = dblIdx >= 0 ? working.slice(dblIdx + 2) : '';
+  const leftParts = leftRaw ? leftRaw.split(':') : [];
+  const rightParts = rightRaw ? rightRaw.split(':') : [];
+
+  const parseGroupList = (parts: string[]): number[] | undefined => {
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!/^[0-9a-f]{1,4}$/.test(p)) return undefined;
+      out.push(parseInt(p, 16));
+    }
+    return out;
+  };
+
+  const left = parseGroupList(leftParts);
+  const right = parseGroupList(rightParts);
+  if (!left || !right) return undefined;
+
+  if (dblIdx < 0) {
+    return left.length === 8 ? left : undefined;
+  }
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return undefined;
+  const groups: number[] = [];
+  for (let i = 0; i < left.length; i++) groups.push(left[i]);
+  for (let i = 0; i < missing; i++) groups.push(0);
+  for (let i = 0; i < right.length; i++) groups.push(right[i]);
+  return groups;
+}
+
+function isPrivateIpv6Groups(g: number[]): boolean {
+  const allZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
+    g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0;
+  if (allZero) return true;
+  const isLoopback = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
+    g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1;
+  if (isLoopback) return true;
+  // IPv4-mapped ::ffff:0:0/96
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return isPrivateIpv4Uint32((((g[6] << 16) | g[7]) >>> 0));
+  }
+  // IPv4-compatible ::/96
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isPrivateIpv4Uint32((((g[6] << 16) | g[7]) >>> 0));
+  }
+  // IPv4-translated ::ffff:0:0:0/96
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return isPrivateIpv4Uint32((((g[6] << 16) | g[7]) >>> 0));
+  }
+  // NAT64 well-known 64:ff9b::/96
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isPrivateIpv4Uint32((((g[6] << 16) | g[7]) >>> 0));
+  }
+  // NAT64 local-use 64:ff9b:1::/48
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true;
+  // Discard 100::/64
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  // Documentation 2001:db8::/32
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  // Unique Local fc00::/7
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  // Deprecated site-local fec0::/10
+  if ((g[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast ff00::/8
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function isBlockedFetchHost(hostRaw: string): boolean {
+  const trimmed = (hostRaw || '').trim().toLowerCase();
+  if (!trimmed || /[\s\x00-\x1f\x7f@\/\\]/.test(trimmed)) return true;
+  const unbracketed = (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  if (!unbracketed) return true;
+
+  if (unbracketed.includes(':') || unbracketed.includes('%')) {
+    const groups = parseIpv6Groups(unbracketed);
+    if (!groups) return true;
+    return isPrivateIpv6Groups(groups);
+  }
+
+  const host = unbracketed.replace(/\.+$/, '');
+  if (!host) return true;
+
+  if (isNumericIpv4Candidate(host)) {
+    const v4 = parseIpv4ToUint32(host);
+    if (v4 === undefined) return true;
+    return isPrivateIpv4Uint32(v4);
+  }
+
+  for (let i = 0; i < BLOCKED_EXACT_HOSTS.length; i++) {
+    if (host === BLOCKED_EXACT_HOSTS[i]) return true;
+  }
+  for (let i = 0; i < BLOCKED_HOST_SUFFIXES.length; i++) {
+    if (host.endsWith(BLOCKED_HOST_SUFFIXES[i])) return true;
+  }
+  // Reject single-label hostnames (mDNS / local search-domain / LAN hosts)
+  if (!host.includes('.')) return true;
+  return false;
+}
+
+function parseWebFetchUrlParts(rawUrl: string): ParsedFetchUrlParts {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('请输入有效的 HTTP/HTTPS 网页地址。');
+  }
+  const schemeMatch = /^(https?):\/\/(.*)$/i.exec(trimmed);
+  if (!schemeMatch) {
+    throw new Error('网页抓取仅支持 http:// 或 https:// 地址。');
+  }
+  const scheme = schemeMatch[1].toLowerCase();
+  const afterScheme = schemeMatch[2];
+  const hashIdx = afterScheme.indexOf('#');
+  const withoutFragment = hashIdx >= 0 ? afterScheme.slice(0, hashIdx) : afterScheme;
+
+  let delimIdx = -1;
+  for (let i = 0; i < withoutFragment.length; i++) {
+    const ch = withoutFragment.charAt(i);
+    if (ch === '/' || ch === '?') {
+      delimIdx = i;
+      break;
+    }
+  }
+  const authority = delimIdx >= 0 ? withoutFragment.slice(0, delimIdx) : withoutFragment;
+  const pathAndQuery = delimIdx >= 0 ? withoutFragment.slice(delimIdx) : '';
+
+  if (!authority || authority.includes('@')) {
+    throw new Error('网页地址无效或包含不被允许的认证信息。');
+  }
+
+  let host = '';
+  let portText = '';
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx < 0) {
+      throw new Error('网页地址中的 IPv6 主机格式无效。');
+    }
+    host = authority.slice(0, closeIdx + 1);
+    const rest = authority.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) {
+        throw new Error('网页地址端口格式无效。');
+      }
+      portText = rest.slice(1);
+    }
+  } else {
+    const colonIdx = authority.lastIndexOf(':');
+    if (colonIdx >= 0) {
+      host = authority.slice(0, colonIdx);
+      portText = authority.slice(colonIdx + 1);
+    } else {
+      host = authority;
+    }
+  }
+
+  if (!host) {
+    throw new Error('网页地址缺少有效主机名。');
+  }
+  if (portText.length > 0) {
+    if (!/^\d+$/.test(portText)) {
+      throw new Error('网页地址端口格式无效。');
+    }
+    const portNum = parseInt(portText, 10);
+    if (!Number.isFinite(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error('网页地址端口超出有效范围 (1-65535)。');
+    }
+  }
+
+  return {
+    scheme,
+    authority,
+    host,
+    pathAndQuery
+  };
+}
+
+export function validateWebFetchUrl(rawUrl: string): string {
+  const parts = parseWebFetchUrlParts(rawUrl);
+  if (isBlockedFetchHost(parts.host)) {
+    throw new Error('出于安全限制，禁止抓取本机、回环或内网地址: ' + parts.host);
+  }
+  return parts.scheme + '://' + parts.authority + parts.pathAndQuery;
+}
+
+function normalizeDotSegments(path: string): string {
+  const rawSegs = path.split('/');
+  const out: string[] = [];
+  for (let i = 0; i < rawSegs.length; i++) {
+    const seg = rawSegs[i];
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  const trailingSlash = path.endsWith('/') && out.length > 0 ? '/' : '';
+  return '/' + out.join('/') + trailingSlash;
+}
+
+export function resolveRedirectUrl(currentUrl: string, locationRaw: string): string {
+  const loc = (locationRaw || '').trim();
+  if (!loc) {
+    throw new Error('抓取网页失败: 重定向目标为空');
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(loc)) {
+    return loc;
+  }
+  const parts = parseWebFetchUrlParts(currentUrl);
+  const origin = parts.scheme + '://' + parts.authority;
+  if (loc.startsWith('//')) {
+    return parts.scheme + ':' + loc;
+  }
+  if (loc.startsWith('/')) {
+    return origin + loc;
+  }
+  const qIdx = parts.pathAndQuery.indexOf('?');
+  const basePath = (qIdx >= 0 ? parts.pathAndQuery.slice(0, qIdx) : parts.pathAndQuery) || '/';
+  if (loc.startsWith('?')) {
+    return origin + basePath + loc;
+  }
+  if (loc.startsWith('#')) {
+    return currentUrl;
+  }
+  const lastSlash = basePath.lastIndexOf('/');
+  const baseDir = lastSlash >= 0 ? basePath.slice(0, lastSlash + 1) : '/';
+  let locPath = loc;
+  let locSuffix = '';
+  for (let i = 0; i < loc.length; i++) {
+    const ch = loc.charAt(i);
+    if (ch === '?' || ch === '#') {
+      locPath = loc.slice(0, i);
+      locSuffix = loc.slice(i);
+      break;
+    }
+  }
+  return origin + normalizeDotSegments(baseDir + locPath) + locSuffix;
+}
+
+function extractLocationHeader(headerObj: Object | undefined): string {
+  if (!headerObj || typeof headerObj !== 'object') return '';
+  const record = headerObj as Record<string, Object>;
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === 'location') {
+      const val = record[keys[i]];
+      if (Array.isArray(val)) {
+        const arr = val as Object[];
+        return arr.length > 0 ? String(arr[0] || '').trim() : '';
+      }
+      return String(val || '').trim();
+    }
+  }
+  return '';
+}
+
+function isRedirectStatus(code: number): boolean {
+  return code === 301 || code === 302 || code === 303 || code === 307 || code === 308;
+}
+
+async function assertHostResolvesPublic(host: string, targetUrl: string): Promise<void> {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (bare.includes(':') || isNumericIpv4Candidate(bare.replace(/\.+$/, ''))) {
+    return;
+  }
+  // In proxy-only environments, DNS resolution happens on the proxy server.
+  if (resolveEffectiveProxy(undefined, undefined, targetUrl) !== undefined) {
+    return;
+  }
+  let addresses: connection.NetAddress[] = [];
+  try {
+    addresses = await connection.getAddressesByName(bare);
+  } catch (_) {
+    return;
+  }
+  for (let i = 0; i < addresses.length; i++) {
+    const ip = addresses[i]?.address || '';
+    if (ip && isBlockedFetchHost(ip)) {
+      throw new Error('出于安全限制，目标域名解析到了本机或内网地址: ' + bare);
+    }
+  }
+}
+
+export function buildSearchHttpOptions(spec: SearchWireRequest): http.HttpRequestOptions {
+  const opts: http.HttpRequestOptions = {
+    method: spec.method === 'POST' ? http.RequestMethod.POST : http.RequestMethod.GET,
+    header: spec.headers,
+    expectDataType: http.HttpDataType.STRING,
+    usingCache: false,
+    readTimeout: 20000,
+    connectTimeout: 12000,
+    maxRedirects: 3
+  };
+  if (spec.method === 'POST' && spec.body) opts.extraData = spec.body;
+  applyProxyToHttpOptions(opts, spec.url);
+  return opts;
+}
+
+export function buildWebFetchHttpOptions(cleanUrl: string): http.HttpRequestOptions {
+  const opts: http.HttpRequestOptions = {
+    method: http.RequestMethod.GET,
+    header: {
+      'User-Agent': 'Mozilla/5.0 (HarmonyOS; kelivo/1.0)',
+      'Accept': 'text/html,application/xhtml+xml,text/plain,application/json,*/*'
+    },
+    expectDataType: http.HttpDataType.STRING,
+    usingCache: false,
+    readTimeout: 20000,
+    connectTimeout: 12000,
+    maxRedirects: 0
+  };
+  applyProxyToHttpOptions(opts, cleanUrl);
+  return opts;
+}
 
 export class WebSearch {
   private request?: http.HttpRequest;
@@ -36,16 +489,7 @@ export class WebSearch {
     const req = http.createHttp();
     this.request = req;
     try {
-      const opts: http.HttpRequestOptions = {
-        method: spec.method === 'POST' ? http.RequestMethod.POST : http.RequestMethod.GET,
-        header: spec.headers,
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        readTimeout: 20000,
-        connectTimeout: 12000,
-        maxRedirects: 3
-      };
-      if (spec.method === 'POST' && spec.body) opts.extraData = spec.body;
+      const opts = buildSearchHttpOptions(spec);
       const response = await req.request(spec.url, opts);
       if (response.responseCode < 200 || response.responseCode >= 300) {
         if (chosen) service.apiKeys = markKeyError(service.apiKeys, chosen.id, response.responseCode);
@@ -60,30 +504,43 @@ export class WebSearch {
 }
 
 export async function fetchWebPage(url: string, maxChars: number = 8000, offset: number = 0): Promise<string> {
-  const cleanUrl = checkEndpoint(url);
-  const req = http.createHttp();
-  try {
-    const response = await req.request(cleanUrl, {
-      method: http.RequestMethod.GET,
-      header: {
-        'User-Agent': 'Mozilla/5.0 (HarmonyOS; kelivo/1.0)',
-        'Accept': 'text/html,application/xhtml+xml,text/plain,application/json,*/*'
-      },
-      expectDataType: http.HttpDataType.STRING,
-      usingCache: false,
-      readTimeout: 20000,
-      connectTimeout: 12000,
-      maxRedirects: 5
-    });
+  let currentUrl = validateWebFetchUrl(url);
+  for (let hop = 0; hop <= MAX_WEB_FETCH_REDIRECTS; hop++) {
+    const parts = parseWebFetchUrlParts(currentUrl);
+    await assertHostResolvesPublic(parts.host, currentUrl);
+    const req = http.createHttp();
+    let response: http.HttpResponse;
+    try {
+      const opts = buildWebFetchHttpOptions(currentUrl);
+      response = await req.request(currentUrl, opts);
+    } finally {
+      req.destroy();
+    }
+    if (isRedirectStatus(response.responseCode)) {
+      if (hop >= MAX_WEB_FETCH_REDIRECTS) {
+        throw new Error('抓取网页失败: 重定向次数超过上限 (' + MAX_WEB_FETCH_REDIRECTS + ')');
+      }
+      const loc = extractLocationHeader(response.header);
+      if (!loc) {
+        throw new Error('抓取网页失败: 重定向响应缺少 Location 头');
+      }
+      const nextRaw = resolveRedirectUrl(currentUrl, loc);
+      currentUrl = validateWebFetchUrl(nextRaw);
+      continue;
+    }
     if (response.responseCode < 200 || response.responseCode >= 300) {
       throw new Error('抓取网页失败: HTTP ' + response.responseCode);
     }
     const raw = response.result as string;
-    const headerRecord = response.header as Record<string, string>;
+    const headerRecord = response.header as Record<string, Object>;
     let contentType = '';
-    Object.keys(headerRecord).forEach((k: string) => {
-      if (k.toLowerCase() === 'content-type') contentType = String(headerRecord[k] || '').toLowerCase();
-    });
+    if (headerRecord && typeof headerRecord === 'object') {
+      Object.keys(headerRecord).forEach((k: string): void => {
+        if (k.toLowerCase() === 'content-type') {
+          contentType = String(headerRecord[k] || '').toLowerCase();
+        }
+      });
+    }
     const readable = (contentType.includes('html') || /^\s*<!doctype|^\s*<html/i.test(raw))
       ? extractHtmlReadableText(raw)
       : raw;
@@ -91,7 +548,6 @@ export async function fetchWebPage(url: string, maxChars: number = 8000, offset:
     const slice = readable.slice(start, start + Math.max(500, maxChars));
     const hasMore = start + slice.length < readable.length;
     return slice + (hasMore ? '\n\n[已截断，总长度 ' + readable.length + ' 字符，可使用 offset=' + (start + slice.length) + ' 继续读取]' : '');
-  } finally {
-    req.destroy();
   }
+  throw new Error('抓取网页失败: 重定向次数超过上限');
 }

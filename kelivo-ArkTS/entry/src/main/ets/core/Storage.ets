@@ -189,7 +189,7 @@ export async function exportChats(context: common.UIAbilityContext, chats: Conve
     const msgs = c.messages.slice();
     for (let j = 0; j < msgs.length; j++) {
       const m = msgs[j];
-      if (m.attachment && !m.attachment.data && m.attachment.filePath) {
+      if (m.attachment && !m.attachment.data && (m.attachment.filePath || m.attachment.textFilePath)) {
         m.attachment = await hydrateAttachmentData(m.attachment);
       }
       if (m.attachments && m.attachments.length) {

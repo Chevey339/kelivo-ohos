@@ -278,8 +278,57 @@ export interface Attachment {
   data: string;
   id?: string;
   filePath?: string;
+  textFilePath?: string;
   sizeBytes?: number;
   kind?: AttachmentKind;
+}
+
+export type AttachmentHydrationMode = 'inline' | 'textFile' | 'pdfExtract' | 'fileText' | 'fileBase64' | 'none';
+
+export interface CompressedImageResult {
+  bytes: Uint8Array;
+  mime: string;
+}
+
+export function isPdfBinaryAttachment(att: Attachment): boolean {
+  return att.kind === 'pdf' || (att.filePath !== undefined && att.filePath.toLowerCase().endsWith('.pdf'));
+}
+
+export function attachmentRequiresOffload(att?: Attachment): boolean {
+  if (!att || !att.data) return false;
+  if (isPdfBinaryAttachment(att)) {
+    if (att.textFilePath) return att.data.length > 0;
+    return att.data.length >= 32 * 1024;
+  }
+  if (att.filePath) return att.data.length > 0;
+  const isBinary = att.mime.startsWith('image/') || att.mime.startsWith('audio/');
+  return isBinary || att.data.length >= 32 * 1024;
+}
+
+export function resolveAttachmentHydrationMode(att: Attachment): AttachmentHydrationMode {
+  if (att.data) return 'inline';
+  if (isPdfBinaryAttachment(att)) {
+    if (att.textFilePath) return 'textFile';
+    if (att.filePath) return 'pdfExtract';
+    return 'none';
+  }
+  if (!att.filePath) return 'none';
+  if (att.kind === 'text' || att.kind === 'docx' || att.mime === 'text/plain') {
+    return 'fileText';
+  }
+  return 'fileBase64';
+}
+
+export function selectCompressedImageResult(
+  originalBytes: Uint8Array,
+  originalMime: string,
+  packedBytes: Uint8Array,
+  packedMime: string
+): CompressedImageResult {
+  if (packedBytes.length < originalBytes.length || originalBytes.length > 3 * 1024 * 1024) {
+    return { bytes: packedBytes, mime: packedMime };
+  }
+  return { bytes: originalBytes, mime: originalMime };
 }
 
 export interface SearchConfig {
@@ -1932,6 +1981,7 @@ export function deepCloneAttachment(att: Attachment): Attachment {
     data: att.data,
     id: att.id,
     filePath: att.filePath,
+    textFilePath: att.textFilePath,
     sizeBytes: att.sizeBytes,
     kind: att.kind
   };

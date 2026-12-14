@@ -6,7 +6,15 @@ import { image } from '@kit.ImageKit';
 import { pdfService } from '@kit.PDFKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
-import { Attachment, AttachmentKind, Conversation, MessageVersion } from './Models';
+import {
+  Attachment,
+  AttachmentKind,
+  CompressedImageResult,
+  Conversation,
+  MessageVersion,
+  resolveAttachmentHydrationMode,
+  selectCompressedImageResult
+} from './Models';
 import { extractZipEntryText } from './ZipReader';
 
 export interface StorageBreakdown {
@@ -97,8 +105,14 @@ export async function readFileHandleBytes(file: fs.File): Promise<Uint8Array> {
   return bytes;
 }
 
-export async function compressImageBytes(bytes: Uint8Array, mime: string, quality: number): Promise<Uint8Array> {
-  if (quality >= 98 && bytes.length <= 2 * 1024 * 1024) return bytes;
+export async function compressImageWithMime(
+  bytes: Uint8Array,
+  mime: string,
+  quality: number
+): Promise<CompressedImageResult> {
+  if (quality >= 98 && bytes.length <= 2 * 1024 * 1024) {
+    return { bytes, mime };
+  }
   const clamped = Math.max(25, Math.min(100, Math.round(quality)));
   const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
   const src = image.createImageSource(buf);
@@ -107,13 +121,18 @@ export async function compressImageBytes(bytes: Uint8Array, mime: string, qualit
     const targetMime = mime === 'image/png' ? 'image/jpeg' : mime;
     const packed = await packer.packToData(src, { format: targetMime, quality: clamped });
     const out = new Uint8Array(packed);
-    return out.length < bytes.length || bytes.length > 3 * 1024 * 1024 ? out : bytes;
+    return selectCompressedImageResult(bytes, mime, out, targetMime);
   } catch (_) {
-    return bytes;
+    return { bytes, mime };
   } finally {
     try { await packer.release(); } catch (__) {}
     try { await src.release(); } catch (__) {}
   }
+}
+
+export async function compressImageBytes(bytes: Uint8Array, mime: string, quality: number): Promise<Uint8Array> {
+  const result = await compressImageWithMime(bytes, mime, quality);
+  return result.bytes;
 }
 
 function stripXmlEntities(text: string): string {
@@ -174,12 +193,29 @@ export async function saveAttachmentToSandbox(
 }
 
 export async function hydrateAttachmentData(att: Attachment): Promise<Attachment> {
-  if (att.data || !att.filePath) return att;
-  const bytes = await readBinaryFile(att.filePath);
+  const mode = resolveAttachmentHydrationMode(att);
+  if (mode === 'inline' || mode === 'none') return att;
   let data = '';
-  if (att.kind === 'text' || att.kind === 'pdf' || att.kind === 'docx' || att.mime === 'text/plain') {
+  if (mode === 'textFile' && att.textFilePath) {
+    try {
+      const textBytes = await readBinaryFile(att.textFilePath);
+      data = util.TextDecoder.create('utf-8').decodeToString(textBytes);
+    } catch (_) {
+      if (att.filePath) {
+        data = (await extractPdfTextFromPath(att.filePath)).slice(0, 512 * 1024);
+      }
+    }
+  } else if (mode === 'pdfExtract' && att.filePath) {
+    try {
+      data = (await extractPdfTextFromPath(att.filePath)).slice(0, 512 * 1024);
+    } catch (err) {
+      data = '[PDF 读取失败: ' + ((err as Error).message || '未知错误') + ']';
+    }
+  } else if (mode === 'fileText' && att.filePath) {
+    const bytes = await readBinaryFile(att.filePath);
     data = util.TextDecoder.create('utf-8').decodeToString(bytes);
-  } else {
+  } else if (mode === 'fileBase64' && att.filePath) {
+    const bytes = await readBinaryFile(att.filePath);
     data = new util.Base64Helper().encodeToStringSync(bytes);
   }
   return {
@@ -188,6 +224,7 @@ export async function hydrateAttachmentData(att: Attachment): Promise<Attachment
     data,
     id: att.id,
     filePath: att.filePath,
+    textFilePath: att.textFilePath,
     sizeBytes: att.sizeBytes,
     kind: att.kind
   };
@@ -218,12 +255,16 @@ async function ingestFileUri(
     if (IMAGE_EXTENSIONS.includes(ext) || (forceImageIfUnknown && !ext)) {
       const safeName = ext ? rawName : rawName + '.jpg';
       const mime = 'image/' + (ext === 'jpg' || !ext ? 'jpeg' : ext);
-      const compressed = await compressImageBytes(bytes, mime, imageQuality);
-      const finalMime = (mime === 'image/png' && compressed !== bytes && imageQuality < 98) ? 'image/jpeg' : mime;
+      const compressedResult = await compressImageWithMime(bytes, mime, imageQuality);
+      const compressed = compressedResult.bytes;
+      const finalMime = compressedResult.mime;
       if (compressed.length > 6 * 1024 * 1024) {
         throw new Error(safeName + ' 压缩后仍超过 6 MB');
       }
-      const savedPath = await saveAttachmentToSandbox(context.filesDir, id, safeName, finalMime, compressed, 'image');
+      const storageName = (finalMime === 'image/jpeg' && ext === 'png')
+        ? safeName.replace(/\.png$/i, '.jpg')
+        : safeName;
+      const savedPath = await saveAttachmentToSandbox(context.filesDir, id, storageName, finalMime, compressed, 'image');
       return {
         id,
         name: safeName,
@@ -235,6 +276,7 @@ async function ingestFileUri(
       };
     } else if (ext === 'pdf') {
       const tempPath = context.filesDir + '/attachments/' + id + '.pdf';
+      const textPath = context.filesDir + '/attachments/' + id + '.txt';
       await ensureDir(context.filesDir + '/attachments');
       await writeBinaryFile(tempPath, bytes);
       let text = '';
@@ -243,12 +285,15 @@ async function ingestFileUri(
       } catch (err) {
         text = '[PDF 读取失败: ' + ((err as Error).message || '未知错误') + ']';
       }
+      const extracted = text.slice(0, 512 * 1024);
+      await writeBinaryFile(textPath, util.TextEncoder.create().encodeInto(extracted));
       return {
         id,
         name: rawName,
         mime: 'text/plain',
-        data: text.slice(0, 512 * 1024),
+        data: extracted,
         filePath: tempPath,
+        textFilePath: textPath,
         sizeBytes: bytes.length,
         kind: 'pdf'
       };
@@ -448,13 +493,19 @@ function guessMediaMime(name: string): string {
   return 'application/octet-stream';
 }
 
-function registerAttRef(map: Map<string, MediaRefLocation>, att: Attachment | undefined, loc: MediaRefLocation): void {
-  if (!att || !att.filePath) return;
-  map.set(att.filePath, loc);
-  const slash = att.filePath.lastIndexOf('/');
+function registerPathRef(map: Map<string, MediaRefLocation>, path: string | undefined, loc: MediaRefLocation): void {
+  if (!path) return;
+  map.set(path, loc);
+  const slash = path.lastIndexOf('/');
   if (slash >= 0) {
-    map.set(att.filePath.slice(slash + 1), loc);
+    map.set(path.slice(slash + 1), loc);
   }
+}
+
+function registerAttRef(map: Map<string, MediaRefLocation>, att: Attachment | undefined, loc: MediaRefLocation): void {
+  if (!att) return;
+  registerPathRef(map, att.filePath, loc);
+  registerPathRef(map, att.textFilePath, loc);
 }
 
 /** Scan stored sandbox media/attachment files and resolve referencing conversations & messages. */

@@ -2621,7 +2621,9 @@ struct Index {
         for (let i = 0; i < sliced.length; i++) {
           const item = sliced[i];
           let nextAtt = item.attachment;
-          if (nextAtt && !nextAtt.data && nextAtt.filePath) nextAtt = await hydrateAttachmentData(nextAtt);
+          if (nextAtt && !nextAtt.data && (nextAtt.filePath || nextAtt.textFilePath)) {
+            nextAtt = await hydrateAttachmentData(nextAtt);
+          }
           let nextAtts = item.attachments;
           if (nextAtts?.length) {
             const loaded: Attachment[] = [];

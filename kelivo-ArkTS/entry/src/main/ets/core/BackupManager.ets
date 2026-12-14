@@ -133,15 +133,21 @@ async function hydrateWorkspaceAttachmentsForBackup(
   const packAttachment = async (att: Attachment): Promise<Attachment> => {
     if (!includeAttachments) return att;
     let outAtt = att;
-    if (!outAtt.data && outAtt.filePath) {
+    if (!outAtt.data && (outAtt.filePath || outAtt.textFilePath)) {
       try {
-        const bytes = await readBinaryFile(outAtt.filePath);
-        if (bytes.length <= MAX_SINGLE_FILE_BYTES && totalFileBytes + bytes.length <= MAX_ARCHIVE_FILES_BYTES) {
-          const base = (outAtt.filePath.split('/').pop() || (outAtt.id || 'file') + '.bin');
-          zipFiles.push({ name: 'upload/' + base, data: bytes });
-          totalFileBytes += bytes.length;
+        let shouldHydrate = !!outAtt.textFilePath;
+        if (outAtt.filePath) {
+          const bytes = await readBinaryFile(outAtt.filePath);
+          if (bytes.length <= MAX_SINGLE_FILE_BYTES && totalFileBytes + bytes.length <= MAX_ARCHIVE_FILES_BYTES) {
+            const base = (outAtt.filePath.split('/').pop() || (outAtt.id || 'file') + '.bin');
+            zipFiles.push({ name: 'upload/' + base, data: bytes });
+            totalFileBytes += bytes.length;
+          }
+          if (bytes.length <= 2 * 1024 * 1024) {
+            shouldHydrate = true;
+          }
         }
-        if (bytes.length <= 2 * 1024 * 1024) {
+        if (shouldHydrate) {
           outAtt = await hydrateAttachmentData(outAtt);
         }
       } catch (_) {}
