@@ -204,6 +204,7 @@ import {
   encodeEditableTextSnapshot,
   hasTraversalPathSegment,
   isSafeSandboxId,
+  isWorkspaceFileExistsError,
   matchSimpleGlob,
   previewKindForWorkspacePath,
   redactEnvSecrets,
@@ -4189,6 +4190,67 @@ export default function localUnitTest() {
       expect(matchSimpleGlob('WorkspaceTools.ets', '**/*.ets')).assertTrue();
       expect(matchSimpleGlob('a/b/c.txt', 'a/?/c.txt')).assertTrue();
       expect(matchSimpleGlob('a/bb/c.txt', 'a/?/c.txt')).assertFalse();
+    });
+
+    it('codex_review_round8_atomic_import_glob_budget_full_line_and_crlf', 0, () => {
+      // 1. Concurrent workspace import reservation avoids collision across simultaneous calls & recognizes EEXIST
+      const activeReserved = new Set<string>();
+      const batch1Existing = new Set<string>();
+      const batch2Existing = new Set<string>();
+      const n1 = allocateUniqueWorkspaceFileName('report.md', batch1Existing, activeReserved, '/ws/a/');
+      const n2 = allocateUniqueWorkspaceFileName('report.md', batch2Existing, activeReserved, '/ws/a/');
+      expect(n1).assertEqual('report.md');
+      expect(n2).assertEqual('report (2).md');
+      // Different workspace root does not collide
+      const nOther = allocateUniqueWorkspaceFileName('report.md', new Set<string>(), activeReserved, '/ws/b/');
+      expect(nOther).assertEqual('report.md');
+      const eexistOhos: Record<string, Object> = { 'code': 13900015, 'message': 'File exists' };
+      const eexistPosix: Record<string, Object> = { 'code': 17, 'message': 'EEXIST' };
+      const otherErr: Record<string, Object> = { 'code': 13900012, 'message': 'Permission denied' };
+      expect(isWorkspaceFileExistsError(eexistOhos)).assertTrue();
+      expect(isWorkspaceFileExistsError(eexistPosix)).assertTrue();
+      expect(isWorkspaceFileExistsError(otherErr)).assertFalse();
+
+      // 2. Glob rejects overly long patterns and enforces cumulative DP work budget across entries
+      let longGlobRejected = false;
+      try {
+        matchSimpleGlob('src/app.ets', 'a'.repeat(300));
+      } catch (_) {
+        longGlobRejected = true;
+      }
+      expect(longGlobRejected).assertTrue();
+
+      const tightBudget: number[] = [500];
+      let budgetExceeded = false;
+      try {
+        for (let i = 0; i < 600; i++) {
+          matchSimpleGlob('src/components/subdir/item_' + i + '.ets', 'src/*/*/item_*.ets', tightBudget);
+        }
+      } catch (_) {
+        budgetExceeded = true;
+      }
+      expect(budgetExceeded).assertTrue();
+
+      // 3. Long lines (>16384 chars) are scanned in full without silent truncation or false '$' match at 16384
+      const longPrefix = 'a'.repeat(18000);
+      const longLine = longPrefix + 'TAIL_NEEDLE';
+      expect(compileSafeLinearRegex('TAIL_NEEDLE', true).test(longLine)).assertTrue();
+      expect(compileSafeLinearRegex('^a+$', true).test(longLine)).assertFalse();
+      expect(compileSafeLinearRegex('TAIL_NEEDLE$', true).test(longLine)).assertTrue();
+      // Exhausting step budget on long line explicitly throws instead of silently truncating
+      let stepAborted = false;
+      try {
+        compileSafeLinearRegex('TAIL_NEEDLE', true).test(longLine, [500]);
+      } catch (_) {
+        stepAborted = true;
+      }
+      expect(stepAborted).assertTrue();
+
+      // 4. '$' and '\b' match CRLF line endings cleanly before trailing '\r'
+      expect(compileSafeLinearRegex('hello$', true).test('hello\r')).assertTrue();
+      expect(compileSafeLinearRegex('^ERROR:\\s*\\d+$', true).test('ERROR: 500\r')).assertTrue();
+      expect(compileSafeLinearRegex('\\bfoo\\b$', true).test('bar foo\r')).assertTrue();
+      expect(compileSafeLinearRegex('hello$', true).test('hello world\r')).assertFalse();
     });
   });
 }

@@ -118,33 +118,54 @@ export function resolveSafeWorkspacePath(workspaceRoot: string, relativePath: st
   return `${cleanRoot}/${stack.join('/')}`;
 }
 
-export function matchSimpleGlob(relPath: string, pattern: string): boolean {
+export const MAX_GLOB_PATTERN_LENGTH = 256;
+export const MAX_GLOB_WORK_BUDGET = 250000;
+
+export function matchSimpleGlob(relPath: string, pattern: string, workBudgetRef?: number[]): boolean {
   const cleanPattern = pattern.trim().replace(/\\/g, '/').toLowerCase();
+  if (cleanPattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    throw new Error(`Glob 模式长度超过上限 (${MAX_GLOB_PATTERN_LENGTH} 字符)`);
+  }
   if (cleanPattern.length === 0 || cleanPattern === '*' || cleanPattern === '**' || cleanPattern === '**/*') {
     return true;
   }
   const text = relPath.replace(/\\/g, '/').toLowerCase();
   // Tokenize glob into linear-time DP ops: 'any_dir' (** /), 'any_all' (**), 'any_seg' (*), 'one_seg' (?), or literal char
+  // Collapse consecutive redundant '*'/'**'/'**/' tokens so degenerate patterns cannot inflate DP rows.
   const tokenKind: number[] = []; // 0=lit, 1=one_seg(?), 2=any_seg(*), 3=any_all(**), 4=any_dir(**/)
   const tokenChar: number[] = [];
   let pi = 0;
   while (pi < cleanPattern.length) {
     const ch = cleanPattern.charAt(pi);
     if (ch === '*') {
-      if (pi + 1 < cleanPattern.length && cleanPattern.charAt(pi + 1) === '*') {
-        if (pi + 2 < cleanPattern.length && cleanPattern.charAt(pi + 2) === '/') {
-          tokenKind.push(4);
-          tokenChar.push(0);
-          pi += 3;
+      let starEnd = pi + 1;
+      while (starEnd < cleanPattern.length && cleanPattern.charAt(starEnd) === '*') {
+        starEnd += 1;
+      }
+      const isDouble = (starEnd - pi) >= 2;
+      if (isDouble) {
+        if (starEnd < cleanPattern.length && cleanPattern.charAt(starEnd) === '/') {
+          const prevKind = tokenKind.length > 0 ? tokenKind[tokenKind.length - 1] : -1;
+          if (prevKind !== 4 && prevKind !== 3) {
+            tokenKind.push(4);
+            tokenChar.push(0);
+          }
+          pi = starEnd + 1;
         } else {
-          tokenKind.push(3);
-          tokenChar.push(0);
-          pi += 2;
+          const prevKind = tokenKind.length > 0 ? tokenKind[tokenKind.length - 1] : -1;
+          if (prevKind !== 3) {
+            tokenKind.push(3);
+            tokenChar.push(0);
+          }
+          pi = starEnd;
         }
       } else {
-        tokenKind.push(2);
-        tokenChar.push(0);
-        pi += 1;
+        const prevKind = tokenKind.length > 0 ? tokenKind[tokenKind.length - 1] : -1;
+        if (prevKind !== 2 && prevKind !== 3) {
+          tokenKind.push(2);
+          tokenChar.push(0);
+        }
+        pi = starEnd;
       }
     } else if (ch === '?') {
       tokenKind.push(1);
@@ -159,6 +180,16 @@ export function matchSimpleGlob(relPath: string, pattern: string): boolean {
 
   const m = tokenKind.length;
   const n = text.length;
+  const cellCost = m * (n + 1);
+  if (workBudgetRef) {
+    workBudgetRef[0] -= cellCost;
+    if (workBudgetRef[0] < 0) {
+      throw new Error('glob 匹配超出计算预算，请简化匹配模式或缩小搜索目录');
+    }
+  } else if (cellCost > MAX_GLOB_WORK_BUDGET) {
+    throw new Error('glob 匹配超出计算预算，请简化匹配模式');
+  }
+
   let prev = new Uint8Array(n + 1);
   let curr = new Uint8Array(n + 1);
   prev[0] = 1;
@@ -677,12 +708,31 @@ export function sanitizeWorkspaceImportFileName(rawName: string, fallbackIndex: 
 
 export function allocateUniqueWorkspaceFileName(
   baseName: string,
-  existingLowerNames: Set<string>
+  existingLowerNames: Set<string>,
+  activeReservedKeys?: Set<string>,
+  rootKeyPrefix: string = ''
 ): string {
-  const lower0 = baseName.toLowerCase();
-  if (!existingLowerNames.has(lower0)) {
-    existingLowerNames.add(lower0);
-    return baseName;
+  const isTaken = (candidate: string): boolean => {
+    const lower = candidate.toLowerCase();
+    if (existingLowerNames.has(lower)) {
+      return true;
+    }
+    if (activeReservedKeys && activeReservedKeys.has(rootKeyPrefix + lower)) {
+      return true;
+    }
+    return false;
+  };
+  const reserve = (candidate: string): string => {
+    const lower = candidate.toLowerCase();
+    existingLowerNames.add(lower);
+    if (activeReservedKeys) {
+      activeReservedKeys.add(rootKeyPrefix + lower);
+    }
+    return candidate;
+  };
+
+  if (!isTaken(baseName)) {
+    return reserve(baseName);
   }
   const dot = baseName.lastIndexOf('.');
   const hasExt = dot > 0 && dot < baseName.length - 1;
@@ -691,16 +741,30 @@ export function allocateUniqueWorkspaceFileName(
   let seq = 2;
   while (seq < 10000) {
     const candidate = `${stem} (${seq})${ext}`;
-    const lower = candidate.toLowerCase();
-    if (!existingLowerNames.has(lower)) {
-      existingLowerNames.add(lower);
-      return candidate;
+    if (!isTaken(candidate)) {
+      return reserve(candidate);
     }
     seq += 1;
   }
-  const fallback = `${stem}_${Date.now()}${ext}`;
-  existingLowerNames.add(fallback.toLowerCase());
-  return fallback;
+  let suffix = Date.now();
+  while (isTaken(`${stem}_${suffix}${ext}`)) {
+    suffix += 1;
+  }
+  return reserve(`${stem}_${suffix}${ext}`);
+}
+
+export function isWorkspaceFileExistsError(err: Object | undefined): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const rec = err as Record<string, Object>;
+  const code = Number(rec['code']);
+  // HarmonyOS CoreFileKit File exists = 13900015; POSIX EEXIST = 17
+  if (code === 13900015 || code === 17) {
+    return true;
+  }
+  const msg = String(rec['message'] || '').toLowerCase();
+  return msg.indexOf('file exists') >= 0 || msg.indexOf('eexist') >= 0;
 }
 
 // ===== Linear-Time (ReDoS-Free) Thompson NFA Regex Engine for Workspace grep =====
@@ -1117,6 +1181,7 @@ export class SafeLinearRegex {
     target: number[],
     rootId: number,
     line: string,
+    effectiveLen: number,
     pos: number,
     visitedGen: Int32Array,
     gen: number
@@ -1135,14 +1200,14 @@ export class SafeLinearRegex {
       } else if (node.op === 'anchor_start') {
         if (pos === 0 && node.out1 >= 0) stack.push(node.out1);
       } else if (node.op === 'anchor_end') {
-        if (pos === line.length && node.out1 >= 0) stack.push(node.out1);
+        if (pos === effectiveLen && node.out1 >= 0) stack.push(node.out1);
       } else if (node.op === 'word_bound') {
         const leftWord = pos > 0 && isWordCode(line.charCodeAt(pos - 1));
-        const rightWord = pos < line.length && isWordCode(line.charCodeAt(pos));
+        const rightWord = pos < effectiveLen && isWordCode(line.charCodeAt(pos));
         if (leftWord !== rightWord && node.out1 >= 0) stack.push(node.out1);
       } else if (node.op === 'non_word_bound') {
         const leftWord = pos > 0 && isWordCode(line.charCodeAt(pos - 1));
-        const rightWord = pos < line.length && isWordCode(line.charCodeAt(pos));
+        const rightWord = pos < effectiveLen && isWordCode(line.charCodeAt(pos));
         if (leftWord === rightWord && node.out1 >= 0) stack.push(node.out1);
       } else {
         target.push(id);
@@ -1151,14 +1216,20 @@ export class SafeLinearRegex {
   }
 
   test(rawLine: string, stepBudgetRef?: number[]): boolean {
-    const line = rawLine.length > MAX_GREP_LINE_CHARS ? rawLine.slice(0, MAX_GREP_LINE_CHARS) : rawLine;
-    const len = line.length;
+    // Normalize CRLF by excluding a trailing '\r' so '$' and '\b' match before CRLF line endings
+    // without silently truncating long lines (NFA runs in O(1) memory across the entire line,
+    // strictly bounded by stepBudget).
+    const len = (rawLine.length > 0 && rawLine.charCodeAt(rawLine.length - 1) === 13)
+      ? rawLine.length - 1
+      : rawLine.length;
+    const budget: number[] = stepBudgetRef ? stepBudgetRef : [MAX_GREP_STEP_BUDGET];
+    const startAnchored = this.nodes[this.startState].op === 'anchor_start';
     const visitedGen = new Int32Array(this.nodes.length);
     let gen = 1;
     let curr: number[] = [];
     let next: number[] = [];
 
-    this.addState(curr, this.startState, line, 0, visitedGen, gen);
+    this.addState(curr, this.startState, rawLine, len, 0, visitedGen, gen);
     for (let pos = 0; pos <= len; pos++) {
       for (let i = 0; i < curr.length; i++) {
         if (this.nodes[curr[i]].op === 'match') {
@@ -1168,17 +1239,18 @@ export class SafeLinearRegex {
       if (pos === len) {
         break;
       }
-      const code = line.charCodeAt(pos);
+      if (startAnchored && curr.length === 0) {
+        return false;
+      }
+      budget[0] -= Math.max(1, curr.length);
+      if (budget[0] <= 0) {
+        throw new Error('grep 正则匹配超出步数预算，扫描未完成，请缩小搜索范围或简化正则');
+      }
+      const code = rawLine.charCodeAt(pos);
       const cmpCode = this.ignoreCase ? toAsciiLowerCode(code) : code;
       next.length = 0;
       gen += 1;
       for (let i = 0; i < curr.length; i++) {
-        if (stepBudgetRef) {
-          stepBudgetRef[0] -= 1;
-          if (stepBudgetRef[0] <= 0) {
-            throw new Error('grep 正则匹配超出步数预算，已中止以防卡顿');
-          }
-        }
         const node = this.nodes[curr[i]];
         let matched = false;
         if (node.op === 'literal') {
@@ -1189,11 +1261,13 @@ export class SafeLinearRegex {
           matched = matchCharClassCode(node.cls, code, this.ignoreCase);
         }
         if (matched && node.out1 >= 0) {
-          this.addState(next, node.out1, line, pos + 1, visitedGen, gen);
+          this.addState(next, node.out1, rawLine, len, pos + 1, visitedGen, gen);
         }
       }
       // Seed unanchored start for matches beginning at pos + 1
-      this.addState(next, this.startState, line, pos + 1, visitedGen, gen);
+      if (!startAnchored) {
+        this.addState(next, this.startState, rawLine, len, pos + 1, visitedGen, gen);
+      }
       const tmp = curr;
       curr = next;
       next = tmp;
