@@ -119,44 +119,103 @@ export function resolveSafeWorkspacePath(workspaceRoot: string, relativePath: st
 }
 
 export function matchSimpleGlob(relPath: string, pattern: string): boolean {
-  const cleanPattern = pattern.trim().replace(/\\/g, '/');
+  const cleanPattern = pattern.trim().replace(/\\/g, '/').toLowerCase();
   if (cleanPattern.length === 0 || cleanPattern === '*' || cleanPattern === '**' || cleanPattern === '**/*') {
     return true;
   }
-  let reStr = '^';
-  let i = 0;
-  while (i < cleanPattern.length) {
-    const ch = cleanPattern.charAt(i);
+  const text = relPath.replace(/\\/g, '/').toLowerCase();
+  // Tokenize glob into linear-time DP ops: 'any_dir' (** /), 'any_all' (**), 'any_seg' (*), 'one_seg' (?), or literal char
+  const tokenKind: number[] = []; // 0=lit, 1=one_seg(?), 2=any_seg(*), 3=any_all(**), 4=any_dir(**/)
+  const tokenChar: number[] = [];
+  let pi = 0;
+  while (pi < cleanPattern.length) {
+    const ch = cleanPattern.charAt(pi);
     if (ch === '*') {
-      if (i + 1 < cleanPattern.length && cleanPattern.charAt(i + 1) === '*') {
-        if (i + 2 < cleanPattern.length && cleanPattern.charAt(i + 2) === '/') {
-          reStr += '(?:.*/)?';
-          i += 3;
+      if (pi + 1 < cleanPattern.length && cleanPattern.charAt(pi + 1) === '*') {
+        if (pi + 2 < cleanPattern.length && cleanPattern.charAt(pi + 2) === '/') {
+          tokenKind.push(4);
+          tokenChar.push(0);
+          pi += 3;
         } else {
-          reStr += '.*';
-          i += 2;
+          tokenKind.push(3);
+          tokenChar.push(0);
+          pi += 2;
         }
       } else {
-        reStr += '[^/]*';
-        i += 1;
+        tokenKind.push(2);
+        tokenChar.push(0);
+        pi += 1;
       }
     } else if (ch === '?') {
-      reStr += '[^/]';
-      i += 1;
-    } else if ('\\^$.|+()[]{}'.indexOf(ch) >= 0) {
-      reStr += '\\' + ch;
-      i += 1;
+      tokenKind.push(1);
+      tokenChar.push(0);
+      pi += 1;
     } else {
-      reStr += ch;
-      i += 1;
+      tokenKind.push(0);
+      tokenChar.push(cleanPattern.charCodeAt(pi));
+      pi += 1;
     }
   }
-  reStr += '$';
-  try {
-    return new RegExp(reStr, 'i').test(relPath.replace(/\\/g, '/'));
-  } catch (_) {
-    return relPath.indexOf(pattern) >= 0;
+
+  const m = tokenKind.length;
+  const n = text.length;
+  let prev = new Uint8Array(n + 1);
+  let curr = new Uint8Array(n + 1);
+  prev[0] = 1;
+  for (let ti = 0; ti < m; ti++) {
+    curr.fill(0);
+    const kind = tokenKind[ti];
+    const lit = tokenChar[ti];
+    if (kind === 3) {
+      // ** matches 0 or more of any character
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j] === 1) seen = 1;
+        curr[j] = seen;
+      }
+    } else if (kind === 4) {
+      // **/ matches empty OR any prefix ending with '/'
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j] === 1) {
+          curr[j] = 1;
+          seen = 1;
+        }
+        if (seen === 1 && j > 0 && text.charCodeAt(j - 1) === 47) {
+          curr[j] = 1;
+        }
+      }
+    } else if (kind === 2) {
+      // * matches 0 or more non-'/' characters
+      let active = 0;
+      for (let j = 0; j <= n; j++) {
+        if (j > 0 && text.charCodeAt(j - 1) === 47) {
+          active = 0;
+        }
+        if (prev[j] === 1) {
+          active = 1;
+        }
+        curr[j] = active;
+      }
+    } else if (kind === 1) {
+      // ? matches 1 non-'/' character
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] === 1 && text.charCodeAt(j - 1) !== 47) {
+          curr[j] = 1;
+        }
+      }
+    } else {
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] === 1 && text.charCodeAt(j - 1) === lit) {
+          curr[j] = 1;
+        }
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
   }
+  return prev[n] === 1;
 }
 
 export function redactEnvSecrets(text: string, secretValues: string[]): string {
@@ -593,4 +652,674 @@ export class WorkspaceLineRangeCollector {
       lastLineSeen: this.currentLine
     };
   }
+}
+
+export function sanitizeWorkspaceImportFileName(rawName: string, fallbackIndex: number): string {
+  let decoded = rawName || '';
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch (_) {}
+  let cleaned = decoded.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
+  cleaned = cleaned.replace(/^\.+/, '').replace(/\.+$/, '').trim();
+  if (cleaned.length === 0 || cleaned === '.' || cleaned === '..') {
+    cleaned = `import_${fallbackIndex + 1}`;
+  }
+  if (cleaned.length > 180) {
+    const dot = cleaned.lastIndexOf('.');
+    if (dot > 0 && cleaned.length - dot <= 16) {
+      cleaned = cleaned.slice(0, 180 - (cleaned.length - dot)) + cleaned.slice(dot);
+    } else {
+      cleaned = cleaned.slice(0, 180);
+    }
+  }
+  return cleaned;
+}
+
+export function allocateUniqueWorkspaceFileName(
+  baseName: string,
+  existingLowerNames: Set<string>
+): string {
+  const lower0 = baseName.toLowerCase();
+  if (!existingLowerNames.has(lower0)) {
+    existingLowerNames.add(lower0);
+    return baseName;
+  }
+  const dot = baseName.lastIndexOf('.');
+  const hasExt = dot > 0 && dot < baseName.length - 1;
+  const stem = hasExt ? baseName.slice(0, dot) : baseName;
+  const ext = hasExt ? baseName.slice(dot) : '';
+  let seq = 2;
+  while (seq < 10000) {
+    const candidate = `${stem} (${seq})${ext}`;
+    const lower = candidate.toLowerCase();
+    if (!existingLowerNames.has(lower)) {
+      existingLowerNames.add(lower);
+      return candidate;
+    }
+    seq += 1;
+  }
+  const fallback = `${stem}_${Date.now()}${ext}`;
+  existingLowerNames.add(fallback.toLowerCase());
+  return fallback;
+}
+
+// ===== Linear-Time (ReDoS-Free) Thompson NFA Regex Engine for Workspace grep =====
+
+export const MAX_GREP_REGEX_PATTERN_LENGTH = 256;
+export const MAX_GREP_NFA_STATES = 512;
+export const MAX_GREP_LINE_CHARS = 16384;
+export const MAX_GREP_STEP_BUDGET = 2000000;
+
+interface RegexCharRange {
+  lo: number;
+  hi: number;
+}
+
+interface RegexCharClassSpec {
+  negated: boolean;
+  ranges: RegexCharRange[];
+  shorthands: string[];
+}
+
+type RegexAstKind = 'empty' | 'literal' | 'any' | 'class' | 'anchor' | 'seq' | 'alt' | 'quant';
+type RegexAnchorKind = 'start' | 'end' | 'word_bound' | 'non_word_bound';
+
+interface RegexAstNode {
+  kind: RegexAstKind;
+  ch?: number;
+  cls?: RegexCharClassSpec;
+  anchor?: RegexAnchorKind;
+  items?: RegexAstNode[];
+  child?: RegexAstNode;
+  min?: number;
+  max?: number; // -1 means unbounded
+}
+
+type NfaNodeOp = 'literal' | 'any' | 'class' | 'split' | 'anchor_start' | 'anchor_end' | 'word_bound' | 'non_word_bound' | 'match';
+
+interface NfaNode {
+  op: NfaNodeOp;
+  ch: number;
+  cls?: RegexCharClassSpec;
+  out1: number;
+  out2: number;
+}
+
+interface NfaFragment {
+  start: number;
+  outs: number[]; // encoded as (nodeIndex * 2 + (isOut2 ? 1 : 0))
+}
+
+function isWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95;
+}
+
+function isSpaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 0xa0;
+}
+
+function toAsciiLowerCode(code: number): number {
+  return (code >= 65 && code <= 90) ? code + 32 : code;
+}
+
+function matchShorthandCode(sh: string, code: number): boolean {
+  if (sh === 'd') return code >= 48 && code <= 57;
+  if (sh === 'D') return !(code >= 48 && code <= 57);
+  if (sh === 'w') return isWordCode(code);
+  if (sh === 'W') return !isWordCode(code);
+  if (sh === 's') return isSpaceCode(code);
+  if (sh === 'S') return !isSpaceCode(code);
+  return false;
+}
+
+function matchCharClassCode(cls: RegexCharClassSpec, code: number, ignoreCase: boolean): boolean {
+  let hit = false;
+  const loCode = ignoreCase ? toAsciiLowerCode(code) : code;
+  const hiCode = (ignoreCase && code >= 97 && code <= 122) ? code - 32 : code;
+  for (let i = 0; i < cls.ranges.length; i++) {
+    const r = cls.ranges[i];
+    if ((code >= r.lo && code <= r.hi) || (ignoreCase && ((loCode >= r.lo && loCode <= r.hi) || (hiCode >= r.lo && hiCode <= r.hi)))) {
+      hit = true;
+      break;
+    }
+  }
+  if (!hit) {
+    for (let i = 0; i < cls.shorthands.length; i++) {
+      if (matchShorthandCode(cls.shorthands[i], code)) {
+        hit = true;
+        break;
+      }
+    }
+  }
+  return cls.negated ? !hit : hit;
+}
+
+class SafeRegexParser {
+  private readonly src: string;
+  private pos: number = 0;
+  private groupDepth: number = 0;
+
+  constructor(src: string) {
+    this.src = src;
+  }
+
+  parse(): RegexAstNode {
+    const node = this.parseAlt();
+    if (this.pos < this.src.length) {
+      throw new Error('正则表达式包含未匹配的右括号或语法错误');
+    }
+    return node;
+  }
+
+  private parseAlt(): RegexAstNode {
+    const branches: RegexAstNode[] = [this.parseSeq()];
+    while (this.pos < this.src.length && this.src.charAt(this.pos) === '|') {
+      this.pos += 1;
+      branches.push(this.parseSeq());
+    }
+    if (branches.length === 1) {
+      return branches[0];
+    }
+    return { kind: 'alt', items: branches };
+  }
+
+  private parseSeq(): RegexAstNode {
+    const items: RegexAstNode[] = [];
+    while (this.pos < this.src.length) {
+      const ch = this.src.charAt(this.pos);
+      if (ch === '|' || ch === ')') {
+        break;
+      }
+      items.push(this.parseQuant());
+    }
+    if (items.length === 0) {
+      return { kind: 'empty' };
+    }
+    if (items.length === 1) {
+      return items[0];
+    }
+    return { kind: 'seq', items };
+  }
+
+  private parseQuant(): RegexAstNode {
+    const atom = this.parseAtom();
+    if (this.pos >= this.src.length) {
+      return atom;
+    }
+    const ch = this.src.charAt(this.pos);
+    let min = -1;
+    let max = -1;
+    if (ch === '*') {
+      min = 0;
+      max = -1;
+      this.pos += 1;
+    } else if (ch === '+') {
+      min = 1;
+      max = -1;
+      this.pos += 1;
+    } else if (ch === '?') {
+      min = 0;
+      max = 1;
+      this.pos += 1;
+    } else if (ch === '{') {
+      const saved = this.pos;
+      const parsed = this.tryParseBraceQuant();
+      if (parsed) {
+        min = parsed[0];
+        max = parsed[1];
+      } else {
+        this.pos = saved;
+        return atom;
+      }
+    } else {
+      return atom;
+    }
+    // Accept optional lazy modifier ('*?', '+?', '??', '{m,n}?')
+    if (this.pos < this.src.length && this.src.charAt(this.pos) === '?') {
+      this.pos += 1;
+    }
+    if (this.pos < this.src.length) {
+      const nextCh = this.src.charAt(this.pos);
+      if (nextCh === '*' || nextCh === '+' || nextCh === '?') {
+        throw new Error('正则表达式包含无效的连续量词');
+      }
+    }
+    if (atom.kind === 'anchor') {
+      throw new Error('正则表达式不支持对锚点应用量词');
+    }
+    return { kind: 'quant', child: atom, min, max };
+  }
+
+  private tryParseBraceQuant(): number[] | undefined {
+    this.pos += 1; // skip '{'
+    const minStart = this.pos;
+    while (this.pos < this.src.length && this.src.charCodeAt(this.pos) >= 48 && this.src.charCodeAt(this.pos) <= 57) {
+      this.pos += 1;
+    }
+    if (this.pos === minStart || this.pos >= this.src.length) {
+      return undefined;
+    }
+    const minVal = parseInt(this.src.slice(minStart, this.pos), 10);
+    if (this.src.charAt(this.pos) === '}') {
+      this.pos += 1;
+      if (minVal > 64) {
+        throw new Error('正则表达式重复次数过大（上限 64）');
+      }
+      return [minVal, minVal];
+    }
+    if (this.src.charAt(this.pos) !== ',') {
+      return undefined;
+    }
+    this.pos += 1;
+    if (this.pos < this.src.length && this.src.charAt(this.pos) === '}') {
+      this.pos += 1;
+      if (minVal > 64) {
+        throw new Error('正则表达式重复次数过大（上限 64）');
+      }
+      return [minVal, -1];
+    }
+    const maxStart = this.pos;
+    while (this.pos < this.src.length && this.src.charCodeAt(this.pos) >= 48 && this.src.charCodeAt(this.pos) <= 57) {
+      this.pos += 1;
+    }
+    if (this.pos === maxStart || this.pos >= this.src.length || this.src.charAt(this.pos) !== '}') {
+      return undefined;
+    }
+    const maxVal = parseInt(this.src.slice(maxStart, this.pos), 10);
+    this.pos += 1;
+    if (maxVal < minVal) {
+      throw new Error('正则表达式重复范围无效');
+    }
+    if (maxVal > 64) {
+      throw new Error('正则表达式重复次数过大（上限 64）');
+    }
+    return [minVal, maxVal];
+  }
+
+  private parseAtom(): RegexAstNode {
+    const ch = this.src.charAt(this.pos);
+    if (ch === '(') {
+      this.groupDepth += 1;
+      if (this.groupDepth > 16) {
+        throw new Error('正则表达式分组嵌套层级过深');
+      }
+      this.pos += 1;
+      if (this.pos < this.src.length && this.src.charAt(this.pos) === '?') {
+        if (this.pos + 1 < this.src.length && this.src.charAt(this.pos + 1) === ':') {
+          this.pos += 2;
+        } else {
+          throw new Error('安全 grep 正则不支持前后瞻或扩展分组语法，请使用标准正则');
+        }
+      }
+      const inner = this.parseAlt();
+      if (this.pos >= this.src.length || this.src.charAt(this.pos) !== ')') {
+        throw new Error('正则表达式缺少右括号');
+      }
+      this.pos += 1;
+      this.groupDepth -= 1;
+      return inner;
+    }
+    if (ch === '[') {
+      return this.parseClass();
+    }
+    if (ch === '^') {
+      this.pos += 1;
+      return { kind: 'anchor', anchor: 'start' };
+    }
+    if (ch === '$') {
+      this.pos += 1;
+      return { kind: 'anchor', anchor: 'end' };
+    }
+    if (ch === '.') {
+      this.pos += 1;
+      return { kind: 'any' };
+    }
+    if (ch === '*' || ch === '+' || ch === '?') {
+      throw new Error('正则表达式量词缺少目标元素');
+    }
+    if (ch === '\\') {
+      return this.parseEscapeAtom();
+    }
+    this.pos += 1;
+    return { kind: 'literal', ch: ch.charCodeAt(0) };
+  }
+
+  private parseHexDigits(count: number): number {
+    if (this.pos + count > this.src.length) {
+      throw new Error('正则表达式十六进制转义不完整');
+    }
+    const hex = this.src.slice(this.pos, this.pos + count);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) {
+      throw new Error('正则表达式十六进制转义无效');
+    }
+    this.pos += count;
+    return parseInt(hex, 16);
+  }
+
+  private parseEscapeCode(): number {
+    if (this.pos >= this.src.length) {
+      throw new Error('正则表达式末尾存在孤立转义符');
+    }
+    const esc = this.src.charAt(this.pos);
+    this.pos += 1;
+    if (esc === 'n') return 10;
+    if (esc === 'r') return 13;
+    if (esc === 't') return 9;
+    if (esc === 'f') return 12;
+    if (esc === 'v') return 11;
+    if (esc === '0') return 0;
+    if (esc === 'x') return this.parseHexDigits(2);
+    if (esc === 'u') return this.parseHexDigits(4);
+    return esc.charCodeAt(0);
+  }
+
+  private parseEscapeAtom(): RegexAstNode {
+    this.pos += 1; // skip '\'
+    if (this.pos >= this.src.length) {
+      throw new Error('正则表达式末尾存在孤立转义符');
+    }
+    const esc = this.src.charAt(this.pos);
+    if (esc >= '1' && esc <= '9') {
+      throw new Error('安全 grep 正则不支持反向引用 (\\1-\\9)');
+    }
+    if (esc === 'd' || esc === 'D' || esc === 'w' || esc === 'W' || esc === 's' || esc === 'S') {
+      this.pos += 1;
+      return { kind: 'class', cls: { negated: false, ranges: [], shorthands: [esc] } };
+    }
+    if (esc === 'b') {
+      this.pos += 1;
+      return { kind: 'anchor', anchor: 'word_bound' };
+    }
+    if (esc === 'B') {
+      this.pos += 1;
+      return { kind: 'anchor', anchor: 'non_word_bound' };
+    }
+    return { kind: 'literal', ch: this.parseEscapeCode() };
+  }
+
+  private parseClass(): RegexAstNode {
+    this.pos += 1; // skip '['
+    let negated = false;
+    if (this.pos < this.src.length && this.src.charAt(this.pos) === '^') {
+      negated = true;
+      this.pos += 1;
+    }
+    const ranges: RegexCharRange[] = [];
+    const shorthands: string[] = [];
+    let first = true;
+    while (this.pos < this.src.length) {
+      const ch = this.src.charAt(this.pos);
+      if (ch === ']' && !first) {
+        this.pos += 1;
+        return { kind: 'class', cls: { negated, ranges, shorthands } };
+      }
+      first = false;
+      let startCode = -1;
+      let isShort = false;
+      if (ch === '\\') {
+        this.pos += 1;
+        if (this.pos >= this.src.length) {
+          throw new Error('字符类转义不完整');
+        }
+        const esc = this.src.charAt(this.pos);
+        if (esc === 'd' || esc === 'D' || esc === 'w' || esc === 'W' || esc === 's' || esc === 'S') {
+          this.pos += 1;
+          shorthands.push(esc);
+          isShort = true;
+        } else {
+          startCode = this.parseEscapeCode();
+        }
+      } else {
+        startCode = ch.charCodeAt(0);
+        this.pos += 1;
+      }
+      if (!isShort && this.pos + 1 < this.src.length && this.src.charAt(this.pos) === '-' && this.src.charAt(this.pos + 1) !== ']') {
+        this.pos += 1; // skip '-'
+        let endCode = -1;
+        if (this.src.charAt(this.pos) === '\\') {
+          this.pos += 1;
+          endCode = this.parseEscapeCode();
+        } else {
+          endCode = this.src.charCodeAt(this.pos);
+          this.pos += 1;
+        }
+        if (endCode < startCode) {
+          throw new Error('正则表达式字符类范围无效');
+        }
+        ranges.push({ lo: startCode, hi: endCode });
+      } else if (!isShort) {
+        ranges.push({ lo: startCode, hi: startCode });
+      }
+    }
+    throw new Error('正则表达式字符类缺少右括号 ]');
+  }
+}
+
+export class SafeLinearRegex {
+  private readonly nodes: NfaNode[];
+  private readonly startState: number;
+  private readonly ignoreCase: boolean;
+
+  constructor(nodes: NfaNode[], startState: number, ignoreCase: boolean) {
+    this.nodes = nodes;
+    this.startState = startState;
+    this.ignoreCase = ignoreCase;
+  }
+
+  stateCount(): number {
+    return this.nodes.length;
+  }
+
+  private addState(
+    target: number[],
+    rootId: number,
+    line: string,
+    pos: number,
+    visitedGen: Int32Array,
+    gen: number
+  ): void {
+    const stack: number[] = [rootId];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (id < 0 || visitedGen[id] === gen) {
+        continue;
+      }
+      visitedGen[id] = gen;
+      const node = this.nodes[id];
+      if (node.op === 'split') {
+        if (node.out2 >= 0) stack.push(node.out2);
+        if (node.out1 >= 0) stack.push(node.out1);
+      } else if (node.op === 'anchor_start') {
+        if (pos === 0 && node.out1 >= 0) stack.push(node.out1);
+      } else if (node.op === 'anchor_end') {
+        if (pos === line.length && node.out1 >= 0) stack.push(node.out1);
+      } else if (node.op === 'word_bound') {
+        const leftWord = pos > 0 && isWordCode(line.charCodeAt(pos - 1));
+        const rightWord = pos < line.length && isWordCode(line.charCodeAt(pos));
+        if (leftWord !== rightWord && node.out1 >= 0) stack.push(node.out1);
+      } else if (node.op === 'non_word_bound') {
+        const leftWord = pos > 0 && isWordCode(line.charCodeAt(pos - 1));
+        const rightWord = pos < line.length && isWordCode(line.charCodeAt(pos));
+        if (leftWord === rightWord && node.out1 >= 0) stack.push(node.out1);
+      } else {
+        target.push(id);
+      }
+    }
+  }
+
+  test(rawLine: string, stepBudgetRef?: number[]): boolean {
+    const line = rawLine.length > MAX_GREP_LINE_CHARS ? rawLine.slice(0, MAX_GREP_LINE_CHARS) : rawLine;
+    const len = line.length;
+    const visitedGen = new Int32Array(this.nodes.length);
+    let gen = 1;
+    let curr: number[] = [];
+    let next: number[] = [];
+
+    this.addState(curr, this.startState, line, 0, visitedGen, gen);
+    for (let pos = 0; pos <= len; pos++) {
+      for (let i = 0; i < curr.length; i++) {
+        if (this.nodes[curr[i]].op === 'match') {
+          return true;
+        }
+      }
+      if (pos === len) {
+        break;
+      }
+      const code = line.charCodeAt(pos);
+      const cmpCode = this.ignoreCase ? toAsciiLowerCode(code) : code;
+      next.length = 0;
+      gen += 1;
+      for (let i = 0; i < curr.length; i++) {
+        if (stepBudgetRef) {
+          stepBudgetRef[0] -= 1;
+          if (stepBudgetRef[0] <= 0) {
+            throw new Error('grep 正则匹配超出步数预算，已中止以防卡顿');
+          }
+        }
+        const node = this.nodes[curr[i]];
+        let matched = false;
+        if (node.op === 'literal') {
+          matched = cmpCode === node.ch;
+        } else if (node.op === 'any') {
+          matched = code !== 10 && code !== 13;
+        } else if (node.op === 'class' && node.cls) {
+          matched = matchCharClassCode(node.cls, code, this.ignoreCase);
+        }
+        if (matched && node.out1 >= 0) {
+          this.addState(next, node.out1, line, pos + 1, visitedGen, gen);
+        }
+      }
+      // Seed unanchored start for matches beginning at pos + 1
+      this.addState(next, this.startState, line, pos + 1, visitedGen, gen);
+      const tmp = curr;
+      curr = next;
+      next = tmp;
+    }
+    return false;
+  }
+}
+
+export function compileSafeLinearRegex(pattern: string, ignoreCase: boolean = true): SafeLinearRegex {
+  if (!pattern || pattern.length === 0) {
+    throw new Error('正则表达式不能为空');
+  }
+  if (pattern.length > MAX_GREP_REGEX_PATTERN_LENGTH) {
+    throw new Error(`正则表达式长度超过上限 (${MAX_GREP_REGEX_PATTERN_LENGTH} 字符)`);
+  }
+  const ast = new SafeRegexParser(pattern).parse();
+  const nodes: NfaNode[] = [];
+
+  const emit = (op: NfaNodeOp, ch: number, cls: RegexCharClassSpec | undefined, out1: number, out2: number): number => {
+    if (nodes.length >= MAX_GREP_NFA_STATES) {
+      throw new Error('正则表达式编译后状态数超过安全上限，请简化表达式');
+    }
+    const idx = nodes.length;
+    nodes.push({ op, ch, cls, out1, out2 });
+    return idx;
+  };
+
+  const patch = (outs: number[], target: number): void => {
+    for (let i = 0; i < outs.length; i++) {
+      const enc = outs[i];
+      const idx = Math.floor(enc / 2);
+      if ((enc % 2) === 0) {
+        nodes[idx].out1 = target;
+      } else {
+        nodes[idx].out2 = target;
+      }
+    }
+  };
+
+  const compileNode = (node: RegexAstNode): NfaFragment => {
+    if (node.kind === 'empty') {
+      const s = emit('split', 0, undefined, -1, -1);
+      return { start: s, outs: [s * 2] };
+    }
+    if (node.kind === 'literal') {
+      const rawCode = node.ch || 0;
+      const code = ignoreCase ? toAsciiLowerCode(rawCode) : rawCode;
+      const s = emit('literal', code, undefined, -1, -1);
+      return { start: s, outs: [s * 2] };
+    }
+    if (node.kind === 'any') {
+      const s = emit('any', 0, undefined, -1, -1);
+      return { start: s, outs: [s * 2] };
+    }
+    if (node.kind === 'class') {
+      const s = emit('class', 0, node.cls, -1, -1);
+      return { start: s, outs: [s * 2] };
+    }
+    if (node.kind === 'anchor') {
+      const op: NfaNodeOp = node.anchor === 'start'
+        ? 'anchor_start'
+        : (node.anchor === 'end'
+          ? 'anchor_end'
+          : (node.anchor === 'word_bound' ? 'word_bound' : 'non_word_bound'));
+      const s = emit(op, 0, undefined, -1, -1);
+      return { start: s, outs: [s * 2] };
+    }
+    if (node.kind === 'seq') {
+      const items = node.items || [];
+      if (items.length === 0) {
+        return compileNode({ kind: 'empty' });
+      }
+      let cur = compileNode(items[0]);
+      for (let i = 1; i < items.length; i++) {
+        const nxt = compileNode(items[i]);
+        patch(cur.outs, nxt.start);
+        cur = { start: cur.start, outs: nxt.outs };
+      }
+      return cur;
+    }
+    if (node.kind === 'alt') {
+      const items = node.items || [];
+      if (items.length === 0) {
+        return compileNode({ kind: 'empty' });
+      }
+      let cur = compileNode(items[0]);
+      for (let i = 1; i < items.length; i++) {
+        const rhs = compileNode(items[i]);
+        const s = emit('split', 0, undefined, cur.start, rhs.start);
+        cur = { start: s, outs: cur.outs.concat(rhs.outs) };
+      }
+      return cur;
+    }
+    // Quantifier: min..max (-1 unbounded)
+    const child = node.child!;
+    const min = node.min || 0;
+    const max = node.max !== undefined ? node.max : -1;
+    const frags: NfaFragment[] = [];
+    for (let i = 0; i < min; i++) {
+      frags.push(compileNode(child));
+    }
+    if (max === -1) {
+      const body = compileNode(child);
+      const s = emit('split', 0, undefined, body.start, -1);
+      patch(body.outs, s);
+      frags.push({ start: s, outs: [s * 2 + 1] });
+    } else if (max > min) {
+      for (let i = min; i < max; i++) {
+        const body = compileNode(child);
+        const s = emit('split', 0, undefined, body.start, -1);
+        frags.push({ start: s, outs: body.outs.concat([s * 2 + 1]) });
+      }
+    }
+    if (frags.length === 0) {
+      return compileNode({ kind: 'empty' });
+    }
+    let combined = frags[0];
+    for (let i = 1; i < frags.length; i++) {
+      patch(combined.outs, frags[i].start);
+      combined = { start: combined.start, outs: frags[i].outs };
+    }
+    return combined;
+  };
+
+  const frag = compileNode(ast);
+  const matchState = emit('match', 0, undefined, -1, -1);
+  patch(frag.outs, matchState);
+  return new SafeLinearRegex(nodes, frag.start, ignoreCase);
 }

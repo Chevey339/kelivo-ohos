@@ -197,8 +197,10 @@ import {
 } from '../main/ets/core/ThirdPartyImport';
 import {
   WorkspaceLineRangeCollector,
+  allocateUniqueWorkspaceFileName,
   buildSafeAttachmentTargetPath,
   buildUnifiedDiff,
+  compileSafeLinearRegex,
   encodeEditableTextSnapshot,
   hasTraversalPathSegment,
   isSafeSandboxId,
@@ -209,6 +211,7 @@ import {
   resolveSafeWorkspacePath,
   sanitizeAttachmentId,
   sanitizeSandboxWorkspaceId,
+  sanitizeWorkspaceImportFileName,
   validateEditableTextBytes
 } from '../main/ets/core/WorkspaceDiff';
 import {
@@ -4134,6 +4137,58 @@ export default function localUnitTest() {
       const scanCapRes = scanCapCol.finish();
       expect(scanCapRes.truncatedByScanCap).assertTrue();
       expect(scanCapRes.linesCollected).assertEqual(0);
+    });
+
+    it('codex_review_round7_unique_import_names_and_linear_grep_regex', 0, () => {
+      // 1. Unique import filename allocation prevents overwriting existing or same-batch files
+      const used = new Set<string>(['readme.md']);
+      expect(sanitizeWorkspaceImportFileName('report%202026.pdf', 0)).assertEqual('report 2026.pdf');
+      expect(sanitizeWorkspaceImportFileName('..', 2)).assertEqual('import_3');
+      expect(sanitizeWorkspaceImportFileName('%E0%A4%A', 4)).assertEqual('%E0%A4%A');
+      expect(allocateUniqueWorkspaceFileName('README.md', used)).assertEqual('README (2).md');
+      expect(allocateUniqueWorkspaceFileName('readme.md', used)).assertEqual('readme (3).md');
+      expect(allocateUniqueWorkspaceFileName('notes.txt', used)).assertEqual('notes.txt');
+      expect(allocateUniqueWorkspaceFileName('notes.txt', used)).assertEqual('notes (2).txt');
+
+      // 2. Linear-time Thompson NFA regex handles standard grep syntax accurately
+      expect(compileSafeLinearRegex('^export\\s+(?:async\\s+)?function\\s+[a-z_][\\w-]*\\(', true).test('export async function fetch_data(')).assertTrue();
+      expect(compileSafeLinearRegex('\\bfoo\\b', true).test('bar FOO!')).assertTrue();
+      expect(compileSafeLinearRegex('\\bfoo\\b', true).test('foobar')).assertFalse();
+      expect(compileSafeLinearRegex('err(?:or)?\\s*:\\s*\\d{2,4}$', true).test('ERROR: 404')).assertTrue();
+      expect(compileSafeLinearRegex('err(?:or)?\\s*:\\s*\\d{2,4}$', true).test('ERROR: 12345')).assertFalse();
+      expect(compileSafeLinearRegex('cat|dog|bird', true).test('my DOG runs')).assertTrue();
+      expect(compileSafeLinearRegex('[^0-9]+', true).test('12345')).assertFalse();
+      expect(compileSafeLinearRegex('^$', true).test('')).assertTrue();
+      expect(compileSafeLinearRegex('^$', true).test('a')).assertFalse();
+
+      // 3. Classic exponential ReDoS patterns run in linear time without stalling
+      const redos1 = compileSafeLinearRegex('(a+)+$', true);
+      const evilLine = 'a'.repeat(4000) + '!';
+      const t0 = Date.now();
+      expect(redos1.test(evilLine)).assertFalse();
+      expect(compileSafeLinearRegex('(a|aa)+$', true).test(evilLine)).assertFalse();
+      expect(compileSafeLinearRegex('^([a-z]+)*$', true).test(evilLine)).assertFalse();
+      expect(compileSafeLinearRegex('(a*)*b', true).test('a'.repeat(2000))).assertFalse();
+      expect(Date.now() - t0 < 1000).assertTrue();
+
+      // 4. Rejects unsupported backtracking-only / oversized regex constructs cleanly
+      const rejectedPats: string[] = ['(a)\\1', '(?=foo)bar', 'a{1,500}', 'a'.repeat(300)];
+      for (let i = 0; i < rejectedPats.length; i++) {
+        let threw = false;
+        try {
+          compileSafeLinearRegex(rejectedPats[i], true);
+        } catch (_) {
+          threw = true;
+        }
+        expect(threw).assertTrue();
+      }
+
+      // 5. Linear-time glob matcher handles nested '**' without regex backtracking
+      expect(matchSimpleGlob('a/b/c/d/e/f/g/file.ets', '**/**/**/**/**/**/nope.ts')).assertFalse();
+      expect(matchSimpleGlob('src/main/ets/core/WorkspaceTools.ets', '**/*.ets')).assertTrue();
+      expect(matchSimpleGlob('WorkspaceTools.ets', '**/*.ets')).assertTrue();
+      expect(matchSimpleGlob('a/b/c.txt', 'a/?/c.txt')).assertTrue();
+      expect(matchSimpleGlob('a/bb/c.txt', 'a/?/c.txt')).assertFalse();
     });
   });
 }

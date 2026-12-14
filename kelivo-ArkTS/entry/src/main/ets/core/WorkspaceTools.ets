@@ -19,6 +19,7 @@ import {
   WorkspacePreviewKind,
   WorkspaceTextSnapshot,
   WorkspaceTextValidation,
+  MAX_GREP_STEP_BUDGET,
   MAX_WORKSPACE_EDIT_BYTES,
   MAX_WORKSPACE_EDIT_LINES,
   MAX_WORKSPACE_IMAGE_BYTES,
@@ -27,13 +28,16 @@ import {
   MAX_WORKSPACE_READ_SCAN_BYTES,
   MAX_WORKSPACE_TEXT_READ_BYTES,
   MAX_WORKSPACE_WRITE_BYTES,
+  allocateUniqueWorkspaceFileName,
   buildUnifiedDiff,
+  compileSafeLinearRegex,
   encodeEditableTextSnapshot,
   matchSimpleGlob,
   previewKindForWorkspacePath,
   redactEnvSecrets,
   resolveSafeWorkspacePath,
   sanitizeSandboxWorkspaceId,
+  sanitizeWorkspaceImportFileName,
   validateEditableTextBytes
 } from './WorkspaceDiff';
 export {
@@ -267,15 +271,36 @@ export async function importPickerFilesToWorkspace(
   if (!uris || uris.length === 0) {
     return 0;
   }
+  const existingLowerNames = new Set<string>();
+  try {
+    const existing = await fs.listFile(rootPath);
+    for (let i = 0; i < existing.length; i++) {
+      existingLowerNames.add(existing[i].toLowerCase());
+    }
+  } catch (_) {}
+
   let count = 0;
   for (let i = 0; i < uris.length; i++) {
     const uri = uris[i];
     const parts = uri.split('/');
     const rawName = parts[parts.length - 1] || `import_${Date.now()}_${i}`;
-    const safeName = decodeURIComponent(rawName).replace(/[\\/:*?"<>|]/g, '_');
+    const safeName = sanitizeWorkspaceImportFileName(rawName, i);
     const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
     try {
-      const dest = resolveSafeWorkspacePath(rootPath, safeName);
+      let uniqueName = allocateUniqueWorkspaceFileName(safeName, existingLowerNames);
+      let dest = resolveSafeWorkspacePath(rootPath, uniqueName);
+      // Guard against concurrent creation of the same name before writing
+      for (let attempt = 0; attempt < 16; attempt++) {
+        let alreadyExists = false;
+        try {
+          alreadyExists = await fs.access(dest);
+        } catch (_) {}
+        if (!alreadyExists) {
+          break;
+        }
+        uniqueName = allocateUniqueWorkspaceFileName(safeName, existingLowerNames);
+        dest = resolveSafeWorkspacePath(rootPath, uniqueName);
+      }
       await copyFileHandleBounded(file, dest, MAX_WORKSPACE_IMPORT_BYTES);
       count += 1;
     } finally {
@@ -469,7 +494,9 @@ export async function executeWorkspaceTool(
       }
       const all = await listWorkspaceTree(root, sub, true);
       const matches: string[] = [];
-      const re = useRegex ? new RegExp(rawPat, 'i') : undefined;
+      const safeRe = useRegex ? compileSafeLinearRegex(rawPat, true) : undefined;
+      const stepBudget: number[] = [MAX_GREP_STEP_BUDGET];
+      const lowerNeedle = rawPat.toLowerCase();
       for (let i = 0; i < all.length && matches.length < 150; i++) {
         const item = all[i];
         if (item.isDir || item.sizeBytes > 512000) {
@@ -483,12 +510,17 @@ export async function executeWorkspaceTool(
           const lines = text.split('\n');
           for (let ln = 0; ln < lines.length && matches.length < 150; ln++) {
             const line = lines[ln];
-            const hit = re ? re.test(line) : line.toLowerCase().indexOf(rawPat.toLowerCase()) >= 0;
+            const hit = safeRe ? safeRe.test(line, stepBudget) : line.toLowerCase().indexOf(lowerNeedle) >= 0;
             if (hit) {
               matches.push(`${item.relPath}:${ln + 1}: ${line.slice(0, 180)}`);
             }
           }
-        } catch (_) {}
+        } catch (err) {
+          const msg = (err as Error)?.message || '';
+          if (msg.indexOf('步数预算') >= 0) {
+            return { text: msg, isError: true };
+          }
+        }
       }
       return {
         text: matches.length > 0 ? redactEnvSecrets(matches.join('\n'), secretValues) : '未找到匹配内容'
