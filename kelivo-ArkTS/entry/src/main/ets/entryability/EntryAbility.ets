@@ -13,6 +13,7 @@ const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
   private winCtrl: AppWindowController = new AppWindowController();
+  private windowStageDestroyed: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
@@ -50,13 +51,17 @@ export default class EntryAbility extends UIAbility {
     const isDark = this.context.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     AppStorage.setOrCreate('systemIsDark', isDark);
 
+    this.windowStageDestroyed = false;
     windowStage.loadContent('pages/Index', (err) => {
-      if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+      if (err.code || this.windowStageDestroyed) {
+        if (err.code) {
+          hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        }
         return;
       }
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
       windowStage.getMainWindow().then((win: window.Window) => {
+        if (this.windowStageDestroyed) return;
         this.winCtrl.attach(win, isDark).catch(() => {});
       }).catch(() => {});
     });
@@ -70,6 +75,7 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     // Main window is destroyed, release UI related resources
+    this.windowStageDestroyed = true;
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
     this.winCtrl.detach();
   }

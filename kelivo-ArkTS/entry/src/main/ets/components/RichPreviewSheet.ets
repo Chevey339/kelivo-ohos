@@ -184,10 +184,10 @@ export struct RichPreviewSheet {
 
   private renderWeb(): void {
     if (this.loaded) return;
-    this.loaded = true;
     const html = buildPreviewHtml(this.previewKind, this.currentSource, !!this.bridge, this.mathFont);
     try {
       this.controller.loadData(html, 'text/html', 'UTF-8', 'https://kelivo.local/');
+      this.loaded = true;
     } catch (_) {}
   }
 
@@ -201,7 +201,6 @@ export struct RichPreviewSheet {
       this.loaded = false;
       this.isEditing = false;
       this.showSource = false;
-      this.renderWeb();
     } catch (e) {
       this.saveError = (e as Error).message || String(e);
     } finally {

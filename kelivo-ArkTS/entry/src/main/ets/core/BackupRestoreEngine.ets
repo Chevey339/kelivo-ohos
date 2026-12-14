@@ -1,6 +1,7 @@
 import {
   ApiKeyEntry,
   BackupScopeConfig,
+  ChatMessage,
   Conversation,
   EnvVar,
   InstructionCard,
@@ -14,11 +15,14 @@ import {
   SkillRecord,
   WorldBook,
   Workspace,
+  deepCloneMessages,
+  isReservedVaultKeyRef,
   normalizeBackupScope,
   normalizeInstructionCards,
   normalizeProxyConfig,
   normalizeProxyType,
   normalizeQuickPhrases,
+  normalizeTranslationPreferences,
   normalizeWorldBooks
 } from './Models';
 import {
@@ -27,6 +31,74 @@ import {
   normalizeUserProfileFields
 } from './MemoryLogic';
 import { ApplyRestoreOutput, ParsedBackupData } from './BackupCodecTypes';
+
+function collectExistingSecretRefs(ws: Workspace): Set<string> {
+  const refs = new Set<string>();
+  const add = (r?: string): void => {
+    const clean = r ? r.trim() : '';
+    if (clean.length > 0 && !isReservedVaultKeyRef(clean)) {
+      refs.add(clean);
+    }
+  };
+  for (let i = 0; i < ws.providers.length; i++) {
+    const p = ws.providers[i];
+    add(p.secretRef);
+    if (p.proxy) add(p.proxy.passwordRef);
+    if (p.oauth) {
+      add(p.oauth.accessTokenRef);
+      add(p.oauth.refreshTokenRef);
+    }
+    if (p.apiKeys) {
+      for (let k = 0; k < p.apiKeys.length; k++) add(p.apiKeys[k].secretRef);
+    }
+  }
+  if (ws.mcpServers) {
+    for (let i = 0; i < ws.mcpServers.length; i++) {
+      add(ws.mcpServers[i].bearerSecretRef);
+      add(ws.mcpServers[i].oauthAccessTokenRef);
+    }
+  }
+  if (ws.search) add(ws.search.secretRef);
+  if (ws.searchServices) {
+    for (let i = 0; i < ws.searchServices.length; i++) {
+      const s = ws.searchServices[i];
+      for (let k = 0; k < s.apiKeys.length; k++) add(s.apiKeys[k].secretRef);
+    }
+  }
+  if (ws.tts) add(ws.tts.secretRef);
+  if (ws.asr) add(ws.asr.secretRef);
+  if (ws.envVars) {
+    for (let i = 0; i < ws.envVars.length; i++) add(ws.envVars[i].secretRef);
+  }
+  if (ws.globalProxy) add(ws.globalProxy.passwordRef);
+  return refs;
+}
+
+function cloneMessagesWithFreshIds(
+  src: ChatMessage[],
+  makeRefId: () => string,
+  idMap: Map<string, string>
+): ChatMessage[] {
+  const cloned = deepCloneMessages(src);
+  for (let i = 0; i < cloned.length; i++) {
+    const oldId = cloned[i].id;
+    const freshId = 'msg-' + makeRefId();
+    idMap.set(oldId, freshId);
+    cloned[i].id = freshId;
+    if (cloned[i].versions) {
+      for (let vi = 0; vi < cloned[i].versions!.length; vi++) {
+        cloned[i].versions![vi].id = freshId + '-v' + vi;
+      }
+    }
+  }
+  for (let i = 0; i < cloned.length; i++) {
+    const q = cloned[i].quote;
+    if (q && idMap.has(q.messageId)) {
+      q.messageId = idMap.get(q.messageId)!;
+    }
+  }
+  return cloned;
+}
 
 export function applyScopedRestore(
   current: Workspace,
@@ -43,16 +115,18 @@ export function applyScopedRestore(
     return true;
   };
 
+  const existingRefs = collectExistingSecretRefs(current);
   const outSecrets: Record<string, string> = {};
   const remapRef = (oldRef: string | undefined, sameDeviceFallback: boolean): string => {
-    if (!oldRef) return '';
-    const secretVal = incoming.secretsToStore[oldRef];
+    const clean = oldRef ? oldRef.trim() : '';
+    if (!clean || isReservedVaultKeyRef(clean)) return '';
+    const secretVal = incoming.secretsToStore[clean];
     if (secretVal !== undefined && secretVal.length > 0) {
       const fresh = makeRefId();
       outSecrets[fresh] = secretVal;
       return fresh;
     }
-    return sameDeviceFallback ? oldRef : '';
+    return (sameDeviceFallback && existingRefs.has(clean)) ? clean : '';
   };
   const isHarmonySource = incoming.sourceName.indexOf('Harmony') >= 0 || incoming.sourceName.indexOf('ArkUI') >= 0;
 
@@ -97,6 +171,8 @@ export function applyScopedRestore(
     browserBookmarks: current.browserBookmarks ? current.browserBookmarks.slice() : [],
     appearance: current.appearance,
     systemSettings: current.systemSettings,
+    translationPrefs: current.translationPrefs,
+    mediaTopics: current.mediaTopics ? current.mediaTopics.slice() : undefined,
     toolOverrides: current.toolOverrides ? current.toolOverrides.slice() : [],
     snapshots: current.snapshots ? current.snapshots.slice() : [],
     userName: current.userName,
@@ -133,15 +209,20 @@ export function applyScopedRestore(
             existing.messages[existing.messages.length - 1].text === inc.messages[inc.messages.length - 1].text;
           if (sameLen && sameLast) continue;
           const remappedId = 'conv-' + makeRefId();
+          const msgIdMap = new Map<string, string>();
+          const remappedMessages = cloneMessagesWithFreshIds(inc.messages, makeRefId, msgIdMap);
+          const remappedOrgThrough = (inc.memoryOrganizedThrough && msgIdMap.has(inc.memoryOrganizedThrough))
+            ? msgIdMap.get(inc.memoryOrganizedThrough)
+            : inc.memoryOrganizedThrough;
           const cloned: Conversation = {
             id: remappedId,
             title: inc.title,
             updated: inc.updated,
             pinned: inc.pinned,
-            messages: inc.messages,
+            messages: remappedMessages,
             personaId: inc.personaId,
             contextStartIndex: inc.contextStartIndex,
-            memoryOrganizedThrough: inc.memoryOrganizedThrough,
+            memoryOrganizedThrough: remappedOrgThrough,
             overrideProviderId: inc.overrideProviderId,
             overrideModel: inc.overrideModel,
             overridePrompt: inc.overridePrompt,
@@ -207,7 +288,10 @@ export function applyScopedRestore(
       promptCaching: p.promptCaching,
       sendConversationCacheKey: p.sendConversationCacheKey,
       balanceUrl: p.balanceUrl,
+      balanceResultPath: p.balanceResultPath,
       lastBalance: p.lastBalance,
+      priceRate: p.priceRate,
+      currency: p.currency,
       builtinSearch: p.builtinSearch,
       builtinUrlContext: p.builtinUrlContext,
       builtinCodeExec: p.builtinCodeExec,
@@ -396,6 +480,9 @@ export function applyScopedRestore(
         next.userProfile = normalizeUserProfileFields((next.userProfile || []).concat(normIncProf));
       }
     }
+    if (Array.isArray(incoming.memoryTraces) && mode === 'overwrite') {
+      next.memoryTraces = incoming.memoryTraces.slice();
+    }
     if (incoming.memorySettings) {
       if (mode === 'overwrite' || !next.memorySettings) {
         next.memorySettings = normalizeMemorySettings(incoming.memorySettings);
@@ -436,7 +523,13 @@ export function applyScopedRestore(
             ocrProviderId: curMd.ocrProviderId,
             ocrModelId: curMd.ocrModelId,
             memoryProviderId: incoming.modelDefaults.memoryProviderId,
-            memoryModelId: incoming.modelDefaults.memoryModelId
+            memoryModelId: incoming.modelDefaults.memoryModelId,
+            imageProviderId: curMd.imageProviderId,
+            imageModelId: curMd.imageModelId,
+            videoProviderId: curMd.videoProviderId,
+            videoModelId: curMd.videoModelId,
+            promptEnhanceProviderId: curMd.promptEnhanceProviderId,
+            promptEnhanceModelId: curMd.promptEnhanceModelId
           };
         }
       } else {
@@ -491,9 +584,17 @@ export function applyScopedRestore(
     }
   }
 
-  // 11. Workspaces
+  // 11. Workspaces (never trust arbitrary external rootPath — only keep known local paths)
   if (allowCategory(scope.workspaces, Array.isArray(incoming.workspaces), srcScope?.workspaces)) {
-    const incWs = incoming.workspaces || [];
+    const knownRootPaths = new Set<string>(
+      (current.workspaces || []).map((w: LocalWorkspace): string => w.rootPath).filter((p: string): boolean => p.length > 0)
+    );
+    const incWs: LocalWorkspace[] = (incoming.workspaces || []).map((w: LocalWorkspace): LocalWorkspace => ({
+      id: w.id,
+      name: w.name,
+      rootPath: (isHarmonySource && knownRootPaths.has(w.rootPath)) ? w.rootPath : '',
+      createdAt: w.createdAt
+    }));
     if (mode === 'overwrite') {
       next.workspaces = incWs.slice();
     } else {
@@ -566,7 +667,8 @@ export function applyScopedRestore(
         voice: incoming.tts.voice,
         speed: incoming.tts.speed,
         language: incoming.tts.language,
-        region: incoming.tts.region
+        region: incoming.tts.region,
+        instruction: incoming.tts.instruction
       };
     }
     if (incoming.asr && (mode === 'overwrite' || !next.asr || next.asr.engine === 'system')) {
@@ -589,25 +691,32 @@ export function applyScopedRestore(
       if (mode === 'overwrite' || !next.modelDefaults?.chatProviderId) {
         const preservedMemProv = next.modelDefaults?.memoryProviderId || '';
         const preservedMemModel = next.modelDefaults?.memoryModelId || '';
+        const curMd = next.modelDefaults;
         const incMd = incoming.modelDefaults;
         next.modelDefaults = {
-          chatProviderId: incMd.chatProviderId || (next.modelDefaults?.chatProviderId || ''),
-          chatModelId: incMd.chatModelId || (next.modelDefaults?.chatModelId || ''),
-          perChatModel: incMd.perChatModel,
-          titleProviderId: incMd.titleProviderId,
-          titleModelId: incMd.titleModelId,
-          summaryProviderId: incMd.summaryProviderId,
-          summaryModelId: incMd.summaryModelId,
-          suggestionsProviderId: incMd.suggestionsProviderId,
-          suggestionsModelId: incMd.suggestionsModelId,
-          compressProviderId: incMd.compressProviderId,
-          compressModelId: incMd.compressModelId,
-          translateProviderId: incMd.translateProviderId,
-          translateModelId: incMd.translateModelId,
-          ocrProviderId: incMd.ocrProviderId,
-          ocrModelId: incMd.ocrModelId,
+          chatProviderId: incMd.chatProviderId || (curMd?.chatProviderId || ''),
+          chatModelId: incMd.chatModelId || (curMd?.chatModelId || ''),
+          perChatModel: incMd.perChatModel ?? curMd?.perChatModel,
+          titleProviderId: incMd.titleProviderId || (curMd?.titleProviderId || ''),
+          titleModelId: incMd.titleModelId || (curMd?.titleModelId || ''),
+          summaryProviderId: incMd.summaryProviderId || curMd?.summaryProviderId,
+          summaryModelId: incMd.summaryModelId || curMd?.summaryModelId,
+          suggestionsProviderId: incMd.suggestionsProviderId || curMd?.suggestionsProviderId,
+          suggestionsModelId: incMd.suggestionsModelId || curMd?.suggestionsModelId,
+          compressProviderId: incMd.compressProviderId || curMd?.compressProviderId,
+          compressModelId: incMd.compressModelId || curMd?.compressModelId,
+          translateProviderId: incMd.translateProviderId || (curMd?.translateProviderId || ''),
+          translateModelId: incMd.translateModelId || (curMd?.translateModelId || ''),
+          ocrProviderId: incMd.ocrProviderId || (curMd?.ocrProviderId || ''),
+          ocrModelId: incMd.ocrModelId || (curMd?.ocrModelId || ''),
           memoryProviderId: incMd.memoryProviderId || preservedMemProv,
-          memoryModelId: incMd.memoryModelId || preservedMemModel
+          memoryModelId: incMd.memoryModelId || preservedMemModel,
+          imageProviderId: incMd.imageProviderId || curMd?.imageProviderId,
+          imageModelId: incMd.imageModelId || curMd?.imageModelId,
+          videoProviderId: incMd.videoProviderId || curMd?.videoProviderId,
+          videoModelId: incMd.videoModelId || curMd?.videoModelId,
+          promptEnhanceProviderId: incMd.promptEnhanceProviderId || curMd?.promptEnhanceProviderId,
+          promptEnhanceModelId: incMd.promptEnhanceModelId || curMd?.promptEnhanceModelId
         };
       }
     }
@@ -616,6 +725,15 @@ export function applyScopedRestore(
     }
     if (incoming.systemSettings && mode === 'overwrite') {
       next.systemSettings = incoming.systemSettings;
+    }
+    if (incoming.translationPrefs && (mode === 'overwrite' || !next.translationPrefs)) {
+      next.translationPrefs = normalizeTranslationPreferences(incoming.translationPrefs);
+    }
+    if (incoming.mediaTopics && incoming.mediaTopics.length > 0 && mode === 'overwrite') {
+      next.mediaTopics = incoming.mediaTopics.slice();
+    }
+    if (incoming.browserBookmarks && mode === 'overwrite') {
+      next.browserBookmarks = incoming.browserBookmarks.slice();
     }
     if (incoming.toolOverrides && mode === 'overwrite') {
       next.toolOverrides = incoming.toolOverrides;

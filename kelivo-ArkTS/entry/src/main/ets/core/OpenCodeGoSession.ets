@@ -7,7 +7,8 @@ import {
   OPENCODE_GO_CONSOLE_URL,
   ProxyConfig
 } from './Models';
-import { newId, readKey, storeKey } from './Storage';
+import { applyProxyToHttpOptions } from './ProxyRuntime';
+import { newId, readVaultMasterKey, storeVaultMasterKey } from './Storage';
 
 export const OPENCODE_GO_CLIENT_ID = 'kelivo';
 const PREFS_NAME = 'opencode_go_sessions';
@@ -108,12 +109,12 @@ function storage(): preferences.Preferences {
 }
 
 async function openVault(): Promise<string> {
-  const existing = await readKey(KEY_ALIAS);
+  const existing = await readVaultMasterKey(KEY_ALIAS);
   if (existing) {
     return existing;
   }
   const key = bytesToHex(await randomBytes(32));
-  await storeKey(KEY_ALIAS, key);
+  await storeVaultMasterKey(KEY_ALIAS, key);
   return key;
 }
 
@@ -249,27 +250,13 @@ export function parseOpenCodeTokenResponse(raw: string, nowMs: number = Date.now
   };
 }
 
-function applyOptionalProxy(opts: http.HttpRequestOptions, proxy?: ProxyConfig, password?: string): void {
-  if (!proxy || !proxy.enabled || !proxy.host || proxy.host.trim().length === 0 || proxy.port <= 0) {
-    return;
-  }
-  const host = proxy.host.trim();
-  const port = proxy.port;
-  if (proxy.type === 'socks5') {
-    const sCfg: http.Socks5Proxy = { host, port, exclusionList: [] };
-    if (proxy.username && proxy.username.trim().length > 0) {
-      sCfg.username = proxy.username.trim();
-      sCfg.password = password || '';
-    }
-    opts.usingSocks5Proxy = sCfg;
-    return;
-  }
-  const hCfg: http.HttpProxy = { host, port, exclusionList: [] };
-  if (proxy.username && proxy.username.trim().length > 0) {
-    hCfg.username = proxy.username.trim();
-    hCfg.password = password || '';
-  }
-  opts.usingProxy = hCfg;
+function applyOptionalProxy(
+  opts: http.HttpRequestOptions,
+  targetUrl: string,
+  proxy?: ProxyConfig,
+  password?: string
+): void {
+  applyProxyToHttpOptions(opts, targetUrl, proxy, password);
 }
 
 export async function postOpenCodeConsoleJson(
@@ -295,7 +282,7 @@ export async function postOpenCodeConsoleJson(
       readTimeout: timeoutMs,
       usingCache: false
     };
-    applyOptionalProxy(opts, proxy, proxyPassword);
+    applyOptionalProxy(opts, url, proxy, proxyPassword);
     const response = await req.request(url, opts);
     const raw = typeof response.result === 'string' ? response.result : '';
     return { status: response.responseCode, body: raw };
@@ -325,7 +312,7 @@ async function getOpenCodeConsoleJson(
       readTimeout: 10000,
       usingCache: false
     };
-    applyOptionalProxy(opts, proxy, proxyPassword);
+    applyOptionalProxy(opts, url, proxy, proxyPassword);
     const response = await req.request(url, opts);
     if (response.responseCode < 200 || response.responseCode >= 300) {
       throw new Error('HTTP ' + response.responseCode);

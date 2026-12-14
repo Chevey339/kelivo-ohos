@@ -1,6 +1,7 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { util } from '@kit.ArkTS';
 import { checkEndpoint } from './Models';
+import { buildRcpProxyConfiguration } from './ProxyRuntime';
 
 export interface WebDavRemoteItem {
   name: string;
@@ -98,8 +99,17 @@ export class WebDavClient {
     return headers;
   }
 
+  private createSession(targetUrl: string): rcp.Session {
+    return rcp.createSession({
+      requestConfiguration: {
+        transfer: { autoRedirect: false },
+        proxy: buildRcpProxyConfiguration(targetUrl)
+      }
+    });
+  }
+
   async testConnection(): Promise<void> {
-    const session = rcp.createSession();
+    const session = this.createSession(this.dirUrl + '/');
     try {
       const propBody = '<?xml version="1.0" encoding="utf-8" ?>' +
         '<d:propfind xmlns:d="DAV:"><d:prop><d:displayname/></d:prop></d:propfind>';
@@ -120,7 +130,7 @@ export class WebDavClient {
   }
 
   async ensureDirectory(): Promise<void> {
-    const session = rcp.createSession();
+    const session = this.createSession(this.dirUrl + '/');
     try {
       if (this.remotePath) {
         const segs = this.remotePath.split('/').filter((s: string): boolean => s.trim().length > 0);
@@ -151,7 +161,7 @@ export class WebDavClient {
   }
 
   async listFiles(): Promise<WebDavRemoteItem[]> {
-    const session = rcp.createSession();
+    const session = this.createSession(this.dirUrl + '/');
     try {
       const propBody = '<?xml version="1.0" encoding="utf-8" ?>' +
         '<d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>';
@@ -177,7 +187,7 @@ export class WebDavClient {
 
   async putBytes(fileName: string, bytes: Uint8Array, contentType: string = 'application/octet-stream'): Promise<void> {
     await this.ensureDirectory();
-    const session = rcp.createSession();
+    const session = this.createSession(this.dirUrl + '/' + encodeURIComponent(fileName));
     try {
       const extra: Record<string, string> = {};
       extra['content-type'] = contentType;
@@ -199,7 +209,7 @@ export class WebDavClient {
   }
 
   async getBytes(fileName: string): Promise<Uint8Array> {
-    const session = rcp.createSession();
+    const session = this.createSession(this.dirUrl + '/' + encodeURIComponent(fileName));
     try {
       const req = new rcp.Request(this.dirUrl + '/' + encodeURIComponent(fileName), 'GET', this.buildHeaders());
       const resp = await session.fetch(req);
@@ -216,7 +226,7 @@ export class WebDavClient {
   }
 
   async deleteFile(fileName: string): Promise<void> {
-    const session = rcp.createSession();
+    const session = this.createSession(this.dirUrl + '/' + encodeURIComponent(fileName));
     try {
       const req = new rcp.Request(this.dirUrl + '/' + encodeURIComponent(fileName), 'DELETE', this.buildHeaders());
       const resp = await session.fetch(req);

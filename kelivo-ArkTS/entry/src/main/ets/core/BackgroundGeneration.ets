@@ -310,12 +310,29 @@ export class BackgroundGenerationManager {
         this.startProgressHeartbeat();
         this.pushProgressNotification(true).catch(() => {});
       }).catch((err: Error) => {
-        this.continuousStarting = false;
         this.cachedWantAgent = undefined;
-        hilog.warn(BG_DOMAIN, BG_TAG, 'startContinuousTask(26.0.1) failed: %{public}s', err.message || String(err));
-        if (this.inBackground && this.tracker.activeCount() > 0) {
-          this.ensureTransientTask();
-        }
+        hilog.warn(BG_DOMAIN, BG_TAG, 'startContinuousTask(26.0.1) failed, falling back: %{public}s', err.message || String(err));
+        wantAgent.getWantAgent(info).then((agent: WantAgent): Promise<backgroundTaskManager.ContinuousTaskNotification> => {
+          return backgroundTaskManager.startBackgroundRunning(ctx, ['dataTransfer'], agent);
+        }).then((res: backgroundTaskManager.ContinuousTaskNotification) => {
+          this.continuousStarting = false;
+          if (this.tracker.activeCount() === 0) {
+            backgroundTaskManager.stopBackgroundRunning(ctx).catch(() => {});
+            return;
+          }
+          this.continuousRunning = true;
+          this.continuousTaskId = -1;
+          this.continuousNotificationId = res.notificationId;
+          this.continuousSlotType = res.slotType;
+          this.startProgressHeartbeat();
+          this.pushProgressNotification(true).catch(() => {});
+        }).catch((fallbackErr: Error) => {
+          this.continuousStarting = false;
+          hilog.warn(BG_DOMAIN, BG_TAG, 'startBackgroundRunning fallback failed: %{public}s', fallbackErr.message || String(fallbackErr));
+          if (this.inBackground && this.tracker.activeCount() > 0) {
+            this.ensureTransientTask();
+          }
+        });
       });
       return;
     }

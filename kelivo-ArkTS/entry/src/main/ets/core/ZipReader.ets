@@ -15,12 +15,26 @@ export {
 };
 
 const MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024;
+const MAX_ZIP_DEFLATE_RATIO = 200;
 
-export async function extractZipEntryBytes(bytes: Uint8Array, entry: ZipEntryMeta): Promise<Uint8Array> {
+export async function extractZipEntryBytes(
+  bytes: Uint8Array,
+  entry: ZipEntryMeta,
+  maxEntryBytes: number = MAX_ZIP_ENTRY_BYTES
+): Promise<Uint8Array> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  if (entry.size > MAX_ZIP_ENTRY_BYTES || entry.encrypted || entry.localOffset + 30 > bytes.length ||
+  const effectiveCap = Math.max(1, Math.min(MAX_ZIP_ENTRY_BYTES, maxEntryBytes));
+  if (entry.size < 0 || entry.compressedSize < 0 || entry.localOffset < 0 ||
+    entry.size > effectiveCap || entry.encrypted || entry.localOffset + 30 > bytes.length ||
     view.getUint32(entry.localOffset, true) !== 0x04034b50) {
     throw new Error('ZIP 条目过大、已加密或损坏: ' + entry.name);
+  }
+  if (entry.method === 0 && entry.compressedSize !== entry.size) {
+    throw new Error('ZIP 存储条目长度不一致: ' + entry.name);
+  }
+  if (entry.method === 8 && entry.size > 4 * 1024 * 1024 &&
+    (entry.compressedSize <= 0 || entry.size / entry.compressedSize > MAX_ZIP_DEFLATE_RATIO)) {
+    throw new Error('ZIP 条目压缩比异常，已拒绝解压: ' + entry.name);
   }
   if (entry.size === 0) return new Uint8Array(0);
   const start = entry.localOffset + 30 + view.getUint16(entry.localOffset + 26, true) + view.getUint16(entry.localOffset + 28, true);
@@ -65,11 +79,15 @@ export async function extractZipEntryBytes(bytes: Uint8Array, entry: ZipEntryMet
   return new Uint8Array(raw);
 }
 
-export async function extractZipEntryText(bytes: Uint8Array, entryName: string): Promise<string> {
+export async function extractZipEntryText(
+  bytes: Uint8Array,
+  entryName: string,
+  maxEntryBytes: number = MAX_ZIP_ENTRY_BYTES
+): Promise<string> {
   const entries = listZipEntries(bytes);
   const found = findZipEntry(entries, entryName);
   if (!found) throw new Error('ZIP 中未找到 ' + entryName);
-  const raw = await extractZipEntryBytes(bytes, found);
+  const raw = await extractZipEntryBytes(bytes, found, maxEntryBytes);
   return util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(raw);
 }
 

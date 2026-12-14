@@ -3,14 +3,26 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { Attachment, ContextLogEntry, Conversation, Provider, RequestLogEntry, UsageStatRow, Workspace, initialWorkspace } from './Models';
+import {
+  Attachment,
+  ChatMessage,
+  ContextLogEntry,
+  Conversation,
+  Provider,
+  RequestLogEntry,
+  UsageStatRow,
+  Workspace,
+  deepCloneMessage,
+  initialWorkspace,
+  isReservedVaultKeyRef
+} from './Models';
 import { UsageEventRow } from './UsageLedger';
 import { MediaBatchRecord } from './MediaCreationModels';
 import { readFlutterZip } from './FlutterBackup';
 import { decodeArchive, encodeArchive } from './ChatArchive';
 import { KelivoDatabase, ConversationSearchHit, ConversationSearchScope } from './Database';
 import { hydrateAttachmentData, pickMultipleAttachments, readFileHandleBytes } from './AttachmentStore';
-export { ConversationSearchHit, ConversationSearchScope };
+export { ConversationSearchHit, ConversationSearchScope, isReservedVaultKeyRef };
 
 export function newId(): string { return util.generateRandomUUID(true); }
 
@@ -20,9 +32,13 @@ function keyQuery(ref: string): asset.AssetMap {
   return query;
 }
 
-export async function readKey(ref: string): Promise<string> {
-  if (!ref) return '';
-  const query = keyQuery(ref);
+function internalVaultQuery(alias: string): asset.AssetMap {
+  const query: asset.AssetMap = new Map();
+  query.set(asset.Tag.ALIAS, util.TextEncoder.create().encodeInto('kelivo.internal.vault.' + alias));
+  return query;
+}
+
+async function queryAssetSecret(query: asset.AssetMap): Promise<string> {
   query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
   try {
     const result = await asset.query(query);
@@ -33,14 +49,50 @@ export async function readKey(ref: string): Promise<string> {
   }
 }
 
-export async function storeKey(ref: string, key: string): Promise<void> {
-  const query = keyQuery(ref);
-  query.set(asset.Tag.SECRET, util.TextEncoder.create().encodeInto(key));
-  query.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+async function putAssetSecret(baseQuery: asset.AssetMap, secret: string): Promise<void> {
+  const putMap: asset.AssetMap = new Map();
+  const aliasVal = baseQuery.get(asset.Tag.ALIAS);
+  if (aliasVal !== undefined) {
+    putMap.set(asset.Tag.ALIAS, aliasVal);
+  }
+  putMap.set(asset.Tag.SECRET, util.TextEncoder.create().encodeInto(secret));
+  putMap.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
   try {
-    await asset.remove(keyQuery(ref));
+    await asset.remove(baseQuery);
   } catch (_) {}
-  await asset.add(query);
+  await asset.add(putMap);
+}
+
+export async function readKey(ref: string): Promise<string> {
+  if (!ref || isReservedVaultKeyRef(ref)) return '';
+  return queryAssetSecret(keyQuery(ref));
+}
+
+export async function storeKey(ref: string, key: string): Promise<void> {
+  if (!ref || isReservedVaultKeyRef(ref)) {
+    throw new Error('禁止写入系统保留密钥槽位');
+  }
+  await putAssetSecret(keyQuery(ref), key);
+}
+
+export async function readVaultMasterKey(alias: string): Promise<string> {
+  if (!alias) return '';
+  const isolated = await queryAssetSecret(internalVaultQuery(alias));
+  if (isolated) return isolated;
+  // Transparent one-time migration from legacy kelivo.<alias> namespace
+  const legacy = await queryAssetSecret(keyQuery(alias));
+  if (legacy) {
+    await putAssetSecret(internalVaultQuery(alias), legacy);
+    try { await asset.remove(keyQuery(alias)); } catch (_) {}
+    return legacy;
+  }
+  return '';
+}
+
+export async function storeVaultMasterKey(alias: string, key: string): Promise<void> {
+  if (!alias) return;
+  await putAssetSecret(internalVaultQuery(alias), key);
+  try { await asset.remove(keyQuery(alias)); } catch (_) {}
 }
 
 export async function forgetKey(ref: string): Promise<void> {
@@ -186,9 +238,9 @@ export async function exportChats(context: common.UIAbilityContext, chats: Conve
   const hydrated: Conversation[] = [];
   for (let i = 0; i < chats.length; i++) {
     const c = chats[i];
-    const msgs = c.messages.slice();
-    for (let j = 0; j < msgs.length; j++) {
-      const m = msgs[j];
+    const msgs: ChatMessage[] = [];
+    for (let j = 0; j < c.messages.length; j++) {
+      const m = deepCloneMessage(c.messages[j]);
       if (m.attachment && !m.attachment.data && (m.attachment.filePath || m.attachment.textFilePath)) {
         m.attachment = await hydrateAttachmentData(m.attachment);
       }
@@ -199,6 +251,14 @@ export async function exportChats(context: common.UIAbilityContext, chats: Conve
         }
         m.attachments = list;
       }
+      if (m.generatedImages && m.generatedImages.length) {
+        const genList: Attachment[] = [];
+        for (let k = 0; k < m.generatedImages.length; k++) {
+          genList.push(await hydrateAttachmentData(m.generatedImages[k]));
+        }
+        m.generatedImages = genList;
+      }
+      msgs.push(m);
     }
     hydrated.push({
       id: c.id,

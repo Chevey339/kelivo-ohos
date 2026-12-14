@@ -1,4 +1,3 @@
-import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { resolveBrandIconId } from '../core/BrandIcons';
@@ -496,6 +495,14 @@ export struct ProviderEditor {
     }
   }
 
+  private canScanBarcode(): boolean {
+    try {
+      return canIUse('SystemCapability.Multimedia.Scan.ScanBarcode');
+    } catch (_) {
+      return false;
+    }
+  }
+
   async importProvider(scan: boolean): Promise<void> {
     if (this.busy) return;
     this.busy = true;
@@ -503,8 +510,14 @@ export struct ProviderEditor {
     try {
       let link = this.importText;
       if (scan) {
-        const result = await scanBarcode.startScanForResult(this.getUIContext().getHostContext() as common.UIAbilityContext,
-          { scanTypes: [scanCore.ScanType.QR_CODE], enableAlbum: true });
+        if (!this.canScanBarcode()) {
+          throw new Error('当前设备不支持扫码导入，请使用粘贴导入');
+        }
+        const scanKit = await import('@kit.ScanKit');
+        const result = await scanKit.scanBarcode.startScanForResult(
+          this.getUIContext().getHostContext() as common.UIAbilityContext,
+          { scanTypes: [scanKit.scanCore.ScanType.QR_CODE], enableAlbum: true }
+        );
         link = result.originalValue;
       }
       const imported = fromProviderText(link, (): string => newId());
@@ -1194,22 +1207,24 @@ export struct ProviderEditor {
   private importProviderSheet() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Button({ type: ButtonType.Capsule }) {
-          Row({ space: 6 }) {
-            SymbolGlyph($r('sys.symbol.camera'))
-              .fontSize(15)
-              .fontColor([$r('app.color.ink')])
-            Text('扫码导入')
-              .fontSize(13)
-              .fontColor($r('app.color.ink'))
+        if (this.canScanBarcode()) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.camera'))
+                .fontSize(15)
+                .fontColor([$r('app.color.ink')])
+              Text('扫码导入')
+                .fontSize(13)
+                .fontColor($r('app.color.ink'))
+            }
           }
+          .height(36)
+          .padding({ left: 14, right: 14 })
+          .backgroundColor($r('app.color.panel'))
+          .onClick(() => {
+            this.importProvider(true);
+          })
         }
-        .height(36)
-        .padding({ left: 14, right: 14 })
-        .backgroundColor($r('app.color.panel'))
-        .onClick(() => {
-          this.importProvider(true);
-        })
 
         PasteButton({
           icon: PasteIconStyle.LINES,

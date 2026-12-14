@@ -369,7 +369,7 @@ export async function executeWorkspaceTool(
       if (oldPart.length === 0 || current.indexOf(oldPart) < 0) {
         return { text: `未在 ${rel} 中找到指定的 old_text 原文`, isError: true };
       }
-      const updated = replaceAll ? current.split(oldPart).join(newPart) : current.replace(oldPart, newPart);
+      const updated = replaceAll ? current.split(oldPart).join(newPart) : current.replace(oldPart, (): string => newPart);
       await writeWorkspaceText(root, rel, updated);
       const diff = redactEnvSecrets(buildUnifiedDiff(rel, current, updated), secretValues);
       return {

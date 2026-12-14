@@ -1,7 +1,8 @@
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { EventReader } from './Protocol';
-import { Attachment, HeaderEntry, McpServerConfig, checkEndpoint } from './Models';
+import { Attachment, HeaderEntry, McpServerConfig, checkFullEndpointUrl } from './Models';
+import { applyProxyToHttpOptions } from './ProxyRuntime';
 import { fetchWebPage } from './WebSearch';
 import { readKey } from './Storage';
 
@@ -53,6 +54,7 @@ export class RemoteTools {
   private active?: http.HttpRequest;
   private sseStreamReq?: http.HttpRequest;
   private pendingSseReplies: Map<number, (reply: RpcReply) => void> = new Map<number, (reply: RpcReply) => void>();
+  private pendingSseRejects: Map<number, (err: Error) => void> = new Map<number, (err: Error) => void>();
   private closed: boolean = false;
 
   constructor(
@@ -61,7 +63,7 @@ export class RemoteTools {
     transport: 'streamable-http' | 'sse' = 'streamable-http',
     customHeaders: HeaderEntry[] = []
   ) {
-    this.endpoint = checkEndpoint(endpoint);
+    this.endpoint = checkFullEndpointUrl(endpoint);
     this.bearer = bearer;
     this.transport = transport;
     this.customHeaders = customHeaders;
@@ -89,27 +91,53 @@ export class RemoteTools {
     this.sseStreamReq?.destroy();
     this.sseStreamReq = undefined;
     this.pendingSseReplies.clear();
+    const rejects = Array.from(this.pendingSseRejects.values());
+    this.pendingSseRejects.clear();
+    for (let i = 0; i < rejects.length; i++) {
+      rejects[i](new Error('MCP 连接已关闭'));
+    }
     if (!this.session) return;
     const req = http.createHttp();
     try {
-      await req.request(this.endpoint, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.DELETE,
         header: this.headers(),
         readTimeout: 4000,
         connectTimeout: 4000,
         maxRedirects: 0
-      });
+      };
+      applyProxyToHttpOptions(opts, this.endpoint);
+      await req.request(this.endpoint, opts);
     } finally { req.destroy(); this.session = ''; this.bearer = ''; }
   }
 
   private resolveSsePostTarget(endpointPayload: string): string {
     const trimmed = endpointPayload.trim();
-    if (/^https?:\/\//i.test(trimmed)) return trimmed;
-    const match = this.endpoint.match(/^(https?:\/\/[^\/]+)/i);
-    const origin = match ? match[1] : this.endpoint;
-    if (trimmed.startsWith('/')) return origin + trimmed;
-    const baseDir = this.endpoint.slice(0, this.endpoint.lastIndexOf('/') + 1);
-    return baseDir + trimmed;
+    if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new Error('SSE MCP 返回了无效的 endpoint');
+    }
+    const baseNoQuery = this.endpoint.split('#')[0].split('?')[0];
+    const match = baseNoQuery.match(/^(https?:\/\/[^\/]+)/i);
+    const origin = match ? match[1].toLowerCase() : '';
+    let resolved = '';
+    if (/^https?:\/\//i.test(trimmed)) {
+      resolved = checkFullEndpointUrl(trimmed);
+    } else if (trimmed.startsWith('//')) {
+      const scheme = baseNoQuery.toLowerCase().startsWith('https://') ? 'https:' : 'http:';
+      resolved = checkFullEndpointUrl(scheme + trimmed);
+    } else if (trimmed.startsWith('/')) {
+      resolved = checkFullEndpointUrl((match ? match[1] : baseNoQuery) + trimmed);
+    } else {
+      const lastSlash = baseNoQuery.lastIndexOf('/');
+      const baseDir = lastSlash >= 0 ? baseNoQuery.slice(0, lastSlash + 1) : (baseNoQuery + '/');
+      resolved = checkFullEndpointUrl(baseDir + trimmed);
+    }
+    const targetMatch = resolved.match(/^(https?:\/\/[^\/]+)/i);
+    const targetOrigin = targetMatch ? targetMatch[1].toLowerCase() : '';
+    if (!origin || !targetOrigin || targetOrigin !== origin) {
+      throw new Error('出于安全限制，SSE MCP endpoint 必须与服务器同源');
+    }
+    return resolved;
   }
 
   private async ensureSseConnected(): Promise<void> {
@@ -121,89 +149,101 @@ export class RemoteTools {
     let currentEvent = 'message';
     let dataLines: string[] = [];
 
-    await new Promise<void>((resolve, reject) => {
-      let resolved = false;
-      const timer = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          reject(new Error('SSE MCP 握手超时'));
-        }
-      }, 12000);
-
-      const dispatchEvent = (evtName: string, data: string): void => {
-        if (evtName === 'endpoint') {
-          this.ssePostUrl = this.resolveSsePostTarget(data);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let resolved = false;
+        const failOnce = (err: Error): void => {
           if (!resolved) {
             resolved = true;
             clearTimeout(timer);
-            resolve();
+            reject(err);
           }
-          return;
-        }
-        try {
-          const reply = JSON.parse(data) as RpcReply;
-          if (reply.id !== undefined) {
-            const waiter = this.pendingSseReplies.get(reply.id);
-            if (waiter) {
-              this.pendingSseReplies.delete(reply.id);
-              waiter(reply);
+        };
+        const timer = setTimeout(() => {
+          failOnce(new Error('SSE MCP 握手超时'));
+        }, 12000);
+
+        const dispatchEvent = (evtName: string, data: string): void => {
+          if (evtName === 'endpoint') {
+            try {
+              this.ssePostUrl = this.resolveSsePostTarget(data);
+            } catch (e) {
+              failOnce(e as Error);
+              return;
             }
+            if (!resolved) {
+              resolved = true;
+              clearTimeout(timer);
+              resolve();
+            }
+            return;
           }
-        } catch (_) {}
-      };
+          try {
+            const reply = JSON.parse(data) as RpcReply;
+            if (reply.id !== undefined) {
+              const waiter = this.pendingSseReplies.get(reply.id);
+              if (waiter) {
+                this.pendingSseReplies.delete(reply.id);
+                this.pendingSseRejects.delete(reply.id);
+                waiter(reply);
+              }
+            }
+          } catch (_) {}
+        };
 
-      const feedLine = (line: string): void => {
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).replace(/^ /, ''));
-        } else if (!line && dataLines.length > 0) {
-          const payload = dataLines.join('\n');
-          const evt = currentEvent;
-          currentEvent = 'message';
-          dataLines = [];
-          dispatchEvent(evt, payload);
-        }
-      };
+        const feedLine = (line: string): void => {
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).replace(/^ /, ''));
+          } else if (!line && dataLines.length > 0) {
+            const payload = dataLines.join('\n');
+            const evt = currentEvent;
+            currentEvent = 'message';
+            dataLines = [];
+            dispatchEvent(evt, payload);
+          }
+        };
 
-      req.on('dataReceive', (chunk: ArrayBuffer) => {
-        buffer += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
-        let cut = buffer.indexOf('\n');
-        while (cut >= 0) {
-          feedLine(buffer.slice(0, cut).replace(/\r$/, ''));
-          buffer = buffer.slice(cut + 1);
-          cut = buffer.indexOf('\n');
-        }
+        req.on('dataReceive', (chunk: ArrayBuffer) => {
+          buffer += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
+          let cut = buffer.indexOf('\n');
+          while (cut >= 0) {
+            feedLine(buffer.slice(0, cut).replace(/\r$/, ''));
+            buffer = buffer.slice(cut + 1);
+            cut = buffer.indexOf('\n');
+          }
+        });
+        req.on('dataEnd', () => {
+          failOnce(new Error('SSE 流提前结束'));
+        });
+        const sseHeaders = this.headers();
+        sseHeaders['Accept'] = 'text/event-stream';
+        const sseOpts: http.HttpRequestOptions = {
+          method: http.RequestMethod.GET,
+          header: sseHeaders,
+          connectTimeout: 12000,
+          readTimeout: 300000,
+          maxRedirects: 0,
+          usingCache: false
+        };
+        applyProxyToHttpOptions(sseOpts, this.endpoint);
+        req.requestInStream(this.endpoint, sseOpts).then((code: number) => {
+          if (code < 200 || code >= 300) {
+            failOnce(new Error('SSE MCP 返回 HTTP ' + code));
+          }
+        }).catch((err: Error) => {
+          failOnce(err);
+        });
       });
-      req.on('dataEnd', () => {
-        if (!resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          reject(new Error('SSE 流提前结束'));
-        }
-      });
-      const sseHeaders = this.headers();
-      sseHeaders['Accept'] = 'text/event-stream';
-      req.requestInStream(this.endpoint, {
-        method: http.RequestMethod.GET,
-        header: sseHeaders,
-        connectTimeout: 12000,
-        readTimeout: 300000,
-        usingCache: false
-      }).then((code: number) => {
-        if ((code < 200 || code >= 300) && !resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          reject(new Error('SSE MCP 返回 HTTP ' + code));
-        }
-      }).catch((err: Error) => {
-        if (!resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          reject(err);
-        }
-      });
-    });
+    } catch (e) {
+      req.destroy();
+      if (this.sseStreamReq === req) {
+        this.sseStreamReq = undefined;
+      }
+      this.ssePostUrl = '';
+      throw e as Error;
+    }
   }
 
   private async post(method: string, params?: Object, notify: boolean = false): Promise<RpcResult> {
@@ -214,26 +254,33 @@ export class RemoteTools {
     const targetUrl = this.transport === 'sse' && this.ssePostUrl ? this.ssePostUrl : this.endpoint;
     const req = http.createHttp();
     this.active = req;
+    const id = ++this.seq;
+    let sseTimer = -1;
+    let waitSse: Promise<RpcReply> | undefined = undefined;
     try {
-      const id = ++this.seq;
       const message: RpcRequest = { jsonrpc: '2.0', method, params };
       if (!notify) message.id = id;
 
-      let waitSse: Promise<RpcReply> | undefined = undefined;
       if (this.transport === 'sse' && !notify) {
         waitSse = new Promise<RpcReply>((resolve, reject) => {
-          const timer = setTimeout(() => {
+          sseTimer = setTimeout(() => {
+            sseTimer = -1;
             this.pendingSseReplies.delete(id);
+            this.pendingSseRejects.delete(id);
             reject(new Error('SSE 工具响应超时'));
           }, 45000);
           this.pendingSseReplies.set(id, (r: RpcReply) => {
-            clearTimeout(timer);
+            if (sseTimer >= 0) { clearTimeout(sseTimer); sseTimer = -1; }
             resolve(r);
+          });
+          this.pendingSseRejects.set(id, (err: Error) => {
+            if (sseTimer >= 0) { clearTimeout(sseTimer); sseTimer = -1; }
+            reject(err);
           });
         });
       }
 
-      const response = await req.request(targetUrl, {
+      const postOpts: http.HttpRequestOptions = {
         method: http.RequestMethod.POST,
         header: this.headers(),
         extraData: JSON.stringify(message),
@@ -242,7 +289,9 @@ export class RemoteTools {
         maxRedirects: 0,
         connectTimeout: 12000,
         readTimeout: 45000
-      });
+      };
+      applyProxyToHttpOptions(postOpts, targetUrl);
+      const response = await req.request(targetUrl, postOpts);
       if (response.responseCode < 200 || response.responseCode > 299) {
         throw new Error('MCP 服务返回 HTTP ' + response.responseCode);
       }
@@ -270,7 +319,18 @@ export class RemoteTools {
       if (reply?.error) throw new Error(reply.error.message || '工具调用失败');
       if (!reply?.result) throw new Error('未收到对应的 MCP 响应');
       return reply.result;
-    } finally { if (this.active === req) { req.destroy(); this.active = undefined; } }
+    } finally {
+      if (sseTimer >= 0) {
+        clearTimeout(sseTimer);
+        sseTimer = -1;
+      }
+      this.pendingSseReplies.delete(id);
+      this.pendingSseRejects.delete(id);
+      req.destroy();
+      if (this.active === req) {
+        this.active = undefined;
+      }
+    }
   }
 
   async discover(): Promise<McpTool[]> {
@@ -372,7 +432,13 @@ export class McpManager {
     if (cfg.oauthAccessTokenRef) token = await readKey(cfg.oauthAccessTokenRef);
     if (!token && cfg.bearerSecretRef) token = await readKey(cfg.bearerSecretRef);
     const client = new RemoteTools(cfg.endpoint, token, cfg.transport, cfg.customHeaders);
-    const tools = await client.discover();
+    let tools: McpTool[] = [];
+    try {
+      tools = await client.discover();
+    } catch (e) {
+      await client.close().catch(() => {});
+      throw e as Error;
+    }
     const tagged = tools.map((t: McpTool): McpTool => {
       return {
         name: t.name,

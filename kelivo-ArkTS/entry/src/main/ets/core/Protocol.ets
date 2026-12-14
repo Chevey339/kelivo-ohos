@@ -174,6 +174,7 @@ interface ReplyResponseItem {
   name?: string;
   arguments?: string;
   content?: ReplyResponsesContentBlock[];
+  summary?: ReplyResponsesContentBlock[];
 }
 interface PlanResponseError { message?: string }
 interface ReplyResponseObj { error?: PlanResponseError; usage?: ReplyUsage; output?: ReplyResponseItem[] }
@@ -753,10 +754,16 @@ export function makeAdvancedChatCall(
       } else {
         const respObj: Record<string, Object> = {};
         respObj['result'] = turn.toolResult || '';
-        contents.push({
-          role: 'user',
-          parts: [{ functionResponse: { name: turn.toolName || 'tool', response: respObj } }]
-        });
+        const respPart: WirePart = { functionResponse: { name: turn.toolName || 'tool', response: respObj } };
+        const prevTurn = contents.length > 0 ? contents[contents.length - 1] : undefined;
+        if (prevTurn && prevTurn.role === 'user' && prevTurn.parts.length > 0 && prevTurn.parts[0].functionResponse) {
+          prevTurn.parts.push(respPart);
+        } else {
+          contents.push({
+            role: 'user',
+            parts: [respPart]
+          });
+        }
       }
     }
 
@@ -1232,15 +1239,18 @@ export function makeAdvancedChatCall(
 
 function usageFromWire(u?: ReplyUsage): TokenUsage | undefined {
   if (!u) return undefined;
-  const prompt = u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0;
-  const completion = u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0;
   const cached = u.cache_read_input_tokens ?? u.cachedContentTokenCount ??
     u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? 0;
   const cacheWrite = u.cache_creation_input_tokens ?? 0;
+  const isAnthropicUsage = u.prompt_tokens === undefined && u.promptTokenCount === undefined &&
+    (u.cache_read_input_tokens !== undefined || u.cache_creation_input_tokens !== undefined);
+  const basePrompt = u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0;
+  const prompt = isAnthropicUsage ? (basePrompt + (u.cache_read_input_tokens ?? 0)) : basePrompt;
+  const completion = u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0;
   const reasoning = u.completion_tokens_details?.reasoning_tokens ??
     u.output_tokens_details?.reasoning_tokens ?? u.thoughtsTokenCount ?? 0;
-  const total = u.total_tokens ?? u.totalTokenCount ?? (prompt + completion);
-  if (prompt === 0 && completion === 0 && total === 0) return undefined;
+  const total = u.total_tokens ?? u.totalTokenCount ?? (prompt + cacheWrite + completion);
+  if (prompt === 0 && completion === 0 && cacheWrite === 0 && total === 0) return undefined;
   return {
     promptTokens: prompt,
     completionTokens: completion,
@@ -1523,6 +1533,34 @@ export function parseRichReply(data: string): RichFragment {
     }
   }
   if (event.output) {
+    for (let i = 0; i < event.output.length; i++) {
+      const outItem = event.output[i];
+      if (outItem.type === 'message' && outItem.content) {
+        for (let j = 0; j < outItem.content.length; j++) {
+          const blk = outItem.content[j];
+          if (blk.text && (!blk.type || blk.type === 'output_text' || blk.type === 'text')) {
+            result.text += blk.text;
+          }
+        }
+      } else if (outItem.type === 'reasoning') {
+        const rBlocks = outItem.summary || outItem.content;
+        if (rBlocks) {
+          for (let j = 0; j < rBlocks.length; j++) {
+            if (rBlocks[j].text) {
+              result.reasoning += rBlocks[j].text;
+            }
+          }
+        }
+      } else if (outItem.type === 'function_call') {
+        result.toolCalls.push({
+          index: i,
+          id: outItem.call_id || outItem.id || ('resp-call-' + i),
+          name: outItem.name || '',
+          argsDelta: outItem.arguments || '',
+          done: true
+        });
+      }
+    }
     collectResponsesOutputCitations(rawHits, event.output);
   }
 
@@ -1564,6 +1602,14 @@ export function parseRichReply(data: string): RichFragment {
         if (block.signature) {
           result.thinkingSignature = (result.thinkingSignature || '') + block.signature;
         }
+      } else if (block.type === 'tool_use') {
+        result.toolCalls.push({
+          index: i,
+          id: block.id || ('claude-tool-' + i),
+          name: block.name || '',
+          argsDelta: JSON.stringify(block.input || {}),
+          done: true
+        });
       } else if (block.type === 'web_search_tool_result') {
         collectClaudeBlockCitations(rawHits, block);
       } else {

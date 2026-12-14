@@ -5,6 +5,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { TtsConfig, checkEndpoint, extractUrlHost } from './Models';
+import { applyProxyToHttpOptions, buildHttpProxy } from './ProxyRuntime';
 import { activateMediaNarrationAudioSession, deactivateManagedAudioSession } from './AudioSessionHelper';
 
 export const GEMINI_DEFAULT_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
@@ -434,7 +435,12 @@ async function synthesizeOpenAiRealtimeTts(
 
       const reqHeaders: Record<string, string> = {};
       reqHeaders['Authorization'] = 'Bearer ' + apiKey;
-      ws.connect(wsUrl, { header: reqHeaders }).catch((err: BusinessError) => {
+      const wsOpts: webSocket.WebSocketRequestOptions = { header: reqHeaders };
+      const wsProxy = buildHttpProxy(undefined, undefined, wsUrl);
+      if (wsProxy) {
+        wsOpts.proxy = wsProxy;
+      }
+      ws.connect(wsUrl, wsOpts).catch((err: BusinessError) => {
         fail(err?.message || '无法连接 OpenAI Realtime 服务');
       });
     });
@@ -448,6 +454,7 @@ export class Narration {
   private engine?: textToSpeech.TextToSpeechEngine;
   private player?: media.AVPlayer;
   private openFd?: fs.File;
+  private clipPath: string = '';
   private sequence: number = 0;
   private paused: boolean = false;
 
@@ -464,13 +471,27 @@ export class Narration {
     }
     const p = this.player;
     this.player = undefined;
+    const fdToClose = this.openFd;
+    this.openFd = undefined;
+    const oldClip = this.clipPath;
+    this.clipPath = '';
+    const releaseResources = (): void => {
+      if (fdToClose) {
+        fs.close(fdToClose).catch(() => {});
+      }
+      if (oldClip) {
+        fs.unlink(oldClip).catch(() => {});
+      }
+    };
     if (p) {
-      p.stop().catch(() => {});
-      p.release().catch(() => {});
-    }
-    if (this.openFd) {
-      fs.close(this.openFd).catch(() => {});
-      this.openFd = undefined;
+      try { p.off('stateChange'); } catch (_) {}
+      p.stop().catch(() => {}).finally(() => {
+        p.release().catch(() => {}).finally(() => {
+          releaseResources();
+        });
+      });
+    } else {
+      releaseResources();
     }
     deactivateManagedAudioSession('narration').catch(() => {});
   }
@@ -603,15 +624,18 @@ export class Narration {
         if (token !== this.sequence) return;
       } else {
         const reqSpec = buildCloudTtsRequest(config, apiKey, text.slice(0, 4000));
-        const resp = await req.request(reqSpec.url, {
+        const ttsOpts: http.HttpRequestOptions = {
           method: http.RequestMethod.POST,
           header: reqSpec.headers,
           extraData: reqSpec.body,
           expectDataType: reqSpec.isJsonAudio ? http.HttpDataType.STRING : http.HttpDataType.ARRAY_BUFFER,
           connectTimeout: 15000,
           readTimeout: 45000,
+          maxRedirects: 0,
           usingCache: false
-        });
+        };
+        applyProxyToHttpOptions(ttsOpts, reqSpec.url);
+        const resp = await req.request(reqSpec.url, ttsOpts);
         if (token !== this.sequence) return;
         if (resp.responseCode < 200 || resp.responseCode >= 300) {
           throw new Error('云端 TTS 返回 HTTP ' + resp.responseCode);
@@ -647,24 +671,63 @@ export class Narration {
       const clipPath = cacheDir + '/tts_playback_' + token + clipExt;
       const outFile = await fs.open(clipPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        await fs.write(outFile.fd, audioBytes.buffer);
+        let writtenOffset = 0;
+        while (writtenOffset < audioBytes.length) {
+          const chunkBuf = audioBytes.buffer.slice(
+            audioBytes.byteOffset + writtenOffset,
+            audioBytes.byteOffset + audioBytes.length
+          );
+          const n = await fs.write(outFile.fd, chunkBuf);
+          if (n <= 0) throw new Error('写入朗读音频缓存失败');
+          writtenOffset += n;
+        }
       } finally {
         await fs.close(outFile);
       }
 
-      if (token !== this.sequence) return;
+      if (token !== this.sequence) {
+        fs.unlink(clipPath).catch(() => {});
+        return;
+      }
       const playFd = await fs.open(clipPath, fs.OpenMode.READ_ONLY);
-      this.openFd = playFd;
+      if (token !== this.sequence) {
+        fs.close(playFd).catch(() => {});
+        fs.unlink(clipPath).catch(() => {});
+        return;
+      }
       const size = (await fs.stat(playFd.fd)).size;
+      if (token !== this.sequence) {
+        fs.close(playFd).catch(() => {});
+        fs.unlink(clipPath).catch(() => {});
+        return;
+      }
       const player = await media.createAVPlayer();
+      if (token !== this.sequence) {
+        player.release().catch(() => {});
+        fs.close(playFd).catch(() => {});
+        fs.unlink(clipPath).catch(() => {});
+        return;
+      }
+      this.openFd = playFd;
+      this.clipPath = clipPath;
       this.player = player;
       player.on('stateChange', (state: string) => {
         if (token !== this.sequence) return;
         if (state === 'initialized') {
-          player.prepare().catch(() => {});
+          player.prepare().catch(() => {
+            if (token === this.sequence) {
+              this.stop();
+              ended('音频准备失败');
+            }
+          });
         } else if (state === 'prepared') {
           activateMediaNarrationAudioSession().catch(() => {});
-          player.play().catch(() => {});
+          player.play().catch(() => {
+            if (token === this.sequence) {
+              this.stop();
+              ended('音频播放失败');
+            }
+          });
         } else if (state === 'completed' || state === 'error') {
           this.stop();
           ended(state === 'error' ? '音频播放失败' : '');

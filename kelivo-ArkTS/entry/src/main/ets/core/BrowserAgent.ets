@@ -1,9 +1,10 @@
 import { webview } from '@kit.ArkWeb';
-import { LocalWorkspace } from './Models';
-import { newId } from './Storage';
+import { EnvVar, LocalWorkspace } from './Models';
+import { newId, readKey } from './Storage';
 import { ToolExecutionOutput } from './ToolLoop';
 import { RegisteredTool } from './ToolRegistry';
-import { fetchWebPage } from './WebSearch';
+import { fetchWebPage, resolveAndValidatePublicIps, validateWebFetchUrl } from './WebSearch';
+import { redactEnvSecrets } from './WorkspaceDiff';
 import { readWorkspaceText } from './WorkspaceTools';
 
 export interface BrowserTab {
@@ -48,7 +49,7 @@ export function buildBrowserTools(): RegisteredTool[] {
           '},"required":["action"]}'
       },
       source: 'browser',
-      requiresApproval: false
+      requiresApproval: true
     }
   ];
 }
@@ -173,7 +174,12 @@ export class BrowserAgentManager {
     this.notify();
   }
 
-  async navigateTab(tab: BrowserTab, rawUrl: string, workspaces: LocalWorkspace[]): Promise<string> {
+  async navigateTab(
+    tab: BrowserTab,
+    rawUrl: string,
+    workspaces: LocalWorkspace[],
+    envVars: EnvVar[] = []
+  ): Promise<string> {
     let url = rawUrl.trim();
     if (url.length === 0) {
       return 'URL 不能为空';
@@ -187,7 +193,15 @@ export class BrowserAgentManager {
       if (!ws) {
         throw new Error(`未找到沙箱工作区: ${wsId}`);
       }
-      const content = await readWorkspaceText(ws.rootPath, relPath);
+      const rawContent = await readWorkspaceText(ws.rootPath, relPath);
+      const secretValues: string[] = [];
+      for (let i = 0; i < envVars.length; i++) {
+        try {
+          const v = await readKey(envVars[i].secretRef);
+          if (v && v.length >= 4) secretValues.push(v);
+        } catch (_) {}
+      }
+      const content = secretValues.length > 0 ? redactEnvSecrets(rawContent, secretValues) : rawContent;
       const html = relPath.toLowerCase().endsWith('.html') || relPath.toLowerCase().endsWith('.htm')
         ? content
         : `<!doctype html><html><body style="font-family:sans-serif;padding:16px"><pre>${content.replace(/</g, '&lt;')}</pre></body></html>`;
@@ -205,6 +219,13 @@ export class BrowserAgentManager {
       url = url.indexOf('.') >= 0 && url.indexOf(' ') < 0
         ? `https://${url}`
         : `https://duckduckgo.com/?q=${encodeURIComponent(url)}`;
+    }
+    if (!url.startsWith('about:')) {
+      url = validateWebFetchUrl(url);
+      const hostMatch = /^https?:\/\/(\[[^\]]+\]|[^\/:?#]+)/i.exec(url);
+      if (hostMatch) {
+        await resolveAndValidatePublicIps(hostMatch[1], url);
+      }
     }
     tab.url = url;
     tab.htmlContent = '';
@@ -237,7 +258,11 @@ export class BrowserAgentManager {
     return unwrapJsString(raw);
   }
 
-  async executeAction(argsJson: string, workspaces: LocalWorkspace[]): Promise<ToolExecutionOutput> {
+  async executeAction(
+    argsJson: string,
+    workspaces: LocalWorkspace[],
+    envVars: EnvVar[] = []
+  ): Promise<ToolExecutionOutput> {
     let args: Record<string, Object> = {};
     try {
       args = JSON.parse(argsJson || '{}') as Record<string, Object>;
@@ -260,7 +285,7 @@ export class BrowserAgentManager {
         const url = typeof args['url'] === 'string' ? (args['url'] as string) : 'https://duckduckgo.com';
         const title = typeof args['title'] === 'string' ? (args['title'] as string) : '新标签页';
         const created = this.newTab(url, title);
-        await this.navigateTab(created, url, workspaces);
+        await this.navigateTab(created, url, workspaces, envVars);
         return { text: `已新建并切换到标签 ${created.id} -> ${created.url}` };
       }
 
@@ -279,7 +304,7 @@ export class BrowserAgentManager {
 
       if (action === 'open') {
         const url = String(args['url'] || '');
-        const msg = await this.navigateTab(tab, url, workspaces);
+        const msg = await this.navigateTab(tab, url, workspaces, envVars);
         if (!tab.attached && /^https?:\/\//i.test(tab.url)) {
           const preview = await fetchWebPage(tab.url, 4000, 0);
           return { text: `${msg}\n（浏览器视图后台预抓正文摘要）\n${preview}` };

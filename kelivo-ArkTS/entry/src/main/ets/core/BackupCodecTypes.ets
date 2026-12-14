@@ -2,14 +2,17 @@ import {
   AppearanceConfig,
   AsrConfig,
   BackupScopeConfig,
+  BrowserBookmark,
   Conversation,
   EnvVar,
   GenerationParams,
   InstructionCard,
   LocalWorkspace,
   McpServerConfig,
+  MediaTopic,
   MemoryEntry,
   MemorySettings,
+  MemoryTrace,
   ModelDefaults,
   Persona,
   Provider,
@@ -20,6 +23,7 @@ import {
   SkillRecord,
   SystemSettings,
   ToolSchemaOverride,
+  TranslationPreferences,
   TtsConfig,
   UserProfileField,
   Workspace,
@@ -39,6 +43,7 @@ export interface ParsedBackupData {
   globalProxy?: ProxyConfig;
   memories?: MemoryEntry[];
   userProfile?: UserProfileField[];
+  memoryTraces?: MemoryTrace[];
   memorySettings?: MemorySettings;
   worldBooks?: WorldBook[];
   quickPhrases?: QuickPhrase[];
@@ -48,12 +53,15 @@ export interface ParsedBackupData {
   workspaces?: LocalWorkspace[];
   envVars?: EnvVar[];
   scheduledTasks?: ScheduledTask[];
+  browserBookmarks?: BrowserBookmark[];
   tts?: TtsConfig;
   asr?: AsrConfig;
   generationParams?: GenerationParams;
   modelDefaults?: ModelDefaults;
   appearance?: AppearanceConfig;
   systemSettings?: SystemSettings;
+  translationPrefs?: TranslationPreferences;
+  mediaTopics?: MediaTopic[];
   toolOverrides?: ToolSchemaOverride[];
   favoriteModels?: string[];
   userName?: string;

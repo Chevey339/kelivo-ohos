@@ -15,6 +15,7 @@ import {
   resolveAttachmentHydrationMode,
   selectCompressedImageResult
 } from './Models';
+import { MediaBatchRecord } from './MediaCreationModels';
 import { extractZipEntryText } from './ZipReader';
 
 export interface StorageBreakdown {
@@ -298,7 +299,7 @@ async function ingestFileUri(
         kind: 'pdf'
       };
     } else if (ext === 'docx') {
-      const xml = await extractZipEntryText(bytes, 'word/document.xml');
+      const xml = await extractZipEntryText(bytes, 'word/document.xml', 16 * 1024 * 1024);
       const text = extractDocxXmlText(xml).slice(0, 512 * 1024);
       const savedPath = await saveAttachmentToSandbox(context.filesDir, id, rawName + '.txt', 'text/plain',
         util.TextEncoder.create().encodeInto(text), 'docx');
@@ -508,10 +509,11 @@ function registerAttRef(map: Map<string, MediaRefLocation>, att: Attachment | un
   registerPathRef(map, att.textFilePath, loc);
 }
 
-/** Scan stored sandbox media/attachment files and resolve referencing conversations & messages. */
+/** Scan stored sandbox media/attachment files and resolve referencing conversations, messages & Media Studio batches. */
 export async function scanStoredMediaItems(
   filesDir: string,
-  conversations: Conversation[]
+  conversations: Conversation[],
+  mediaBatches: MediaBatchRecord[] = []
 ): Promise<StoredMediaEntry[]> {
   const refMap = new Map<string, MediaRefLocation>();
   for (let ci = 0; ci < conversations.length; ci++) {
@@ -539,6 +541,19 @@ export async function scanStoredMediaItems(
             }
           }
         }
+      }
+    }
+  }
+  for (let bi = 0; bi < mediaBatches.length; bi++) {
+    const batch = mediaBatches[bi];
+    const loc: MediaRefLocation = {
+      convId: '',
+      convTitle: '媒体创作工坊',
+      msgId: batch.id
+    };
+    if (batch.outputs) {
+      for (let oi = 0; oi < batch.outputs.length; oi++) {
+        registerPathRef(refMap, batch.outputs[oi].filePath, loc);
       }
     }
   }

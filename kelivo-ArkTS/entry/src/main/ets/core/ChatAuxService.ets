@@ -305,7 +305,12 @@ export async function runChatOcrOnImage(
   const call = makeAdvancedChatCall(role.prov, auth.key, '', [ocrMsg], { modelId: role.model, conversationId: chatId });
   const s = new ChatStream();
   let out = '';
-  await s.runRich(call, (frag: RichFragment) => { out += frag.text; });
+  await s.runRich(call, (frag: RichFragment) => { out += frag.text; }, {
+    providerName: role.prov.name,
+    modelId: role.model,
+    proxy: role.prov.proxy,
+    proxyPassword: auth.proxyPass
+  });
   return out.trim();
 }
 
@@ -389,13 +394,25 @@ export async function executeChatRegisteredTool(
     );
   }
   if (tool.source === 'skill') {
-    return executeSkillTool(argsJson, env.workspace.skills || defaultBuiltinSkills());
+    const allSkills = env.workspace.skills || defaultBuiltinSkills();
+    const allowedIds = chat.enabledSkillIds !== undefined
+      ? chat.enabledSkillIds
+      : (persona.skillIds || []);
+    const boundSkills = allowedIds.length > 0
+      ? allSkills.filter((sk): boolean => allowedIds.includes(sk.id))
+      : allSkills;
+    return executeSkillTool(argsJson, boundSkills);
   }
   if (tool.source === 'browser') {
     if (env.shouldOpenBrowserPanel(chat.id)) {
       env.onOpenBrowserPanel();
     }
-    return env.browserManager.executeAction(argsJson, env.workspace.workspaces || []);
+    const boundWs = env.workspaceForChat(chat, persona);
+    return env.browserManager.executeAction(
+      argsJson,
+      boundWs ? [boundWs] : [],
+      env.workspace.envVars || []
+    );
   }
   if (tool.source === 'device') {
     const bridge: DeviceToolBridge = {

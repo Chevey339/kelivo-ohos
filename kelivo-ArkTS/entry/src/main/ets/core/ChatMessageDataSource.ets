@@ -7,20 +7,33 @@ export interface ChatMessageRowItem {
   renderKey: string;
 }
 
+function fnv1aHash(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
 export function buildChatMessageRenderKey(msg: ChatMessage): string {
   const total = msg.versions?.length || 1;
   const activeIdx = msg.activeVersion ?? (total - 1);
   const verId = msg.versions?.[activeIdx]?.id || '';
-  return `${msg.id}-${total}-${activeIdx}-${verId}-${msg.text.length}-${(msg.translation || '').length}`;
-}
-
-export function buildChatMessageSignature(msg: ChatMessage): string {
-  const attCount = msg.attachments ? msg.attachments.length : 0;
+  const attCount = msg.attachments ? msg.attachments.length : (msg.attachment ? 1 : 0);
   const toolCount = msg.toolCalls ? msg.toolCalls.length : 0;
   const sourceCount = msg.sources ? msg.sources.length : 0;
   const genImgCount = msg.generatedImages ? msg.generatedImages.length : 0;
-  const reasonLen = msg.reasoning ? msg.reasoning.length : 0;
-  return `${buildChatMessageRenderKey(msg)}-${reasonLen}-${attCount}-${toolCount}-${sourceCount}-${genImgCount}-${msg.isSummary ? 1 : 0}`;
+  const reason = msg.reasoning || '';
+  const trans = msg.translation || '';
+  const textHash = fnv1aHash(msg.text);
+  const transHash = trans ? fnv1aHash(trans) : 0;
+  const reasonHash = reason ? fnv1aHash(reason) : 0;
+  return `${msg.id}-${total}-${activeIdx}-${verId}-${msg.text.length}-${textHash}-${trans.length}-${transHash}-${reason.length}-${reasonHash}-${attCount}-${toolCount}-${sourceCount}-${genImgCount}-${msg.isSummary ? 1 : 0}`;
+}
+
+export function buildChatMessageSignature(msg: ChatMessage): string {
+  return buildChatMessageRenderKey(msg);
 }
 
 export class ChatMessageDataSource implements IDataSource {
@@ -64,6 +77,7 @@ export class ChatMessageDataSource implements IDataSource {
       });
     }
 
+    const prevCount = this.snapshots.length;
     const plan = planChatMessageSync(this.snapshots, nextSnaps);
     this.items = nextItems;
     this.snapshots = nextSnaps;
@@ -72,6 +86,10 @@ export class ChatMessageDataSource implements IDataSource {
       return;
     }
     if (plan.kind === 'append') {
+      if (prevCount === 0 || plan.indices.length > 1) {
+        this.notifyReload();
+        return;
+      }
       for (let i = 0; i < plan.indices.length; i++) {
         this.notifyAdd(plan.indices[i]);
       }

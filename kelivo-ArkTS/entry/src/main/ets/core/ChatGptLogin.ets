@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { url, util } from '@kit.ArkTS';
+import { util } from '@kit.ArkTS';
 import { socket } from '@kit.NetworkKit';
 import { randomBytes, sha256Bytes } from './BackupCrypto';
 import {
@@ -15,16 +15,49 @@ function base64url(data: Uint8Array): string {
   return new util.Base64Helper().encodeToStringSync(data).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
+function decodeQueryComponent(raw: string): string {
+  const spaced = raw.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(spaced);
+  } catch (_) {
+    return spaced;
+  }
+}
+
+function parseQueryParamsMap(queryString: string): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const trimmed = queryString.split('#')[0];
+  if (!trimmed) return map;
+  const pairs = trimmed.split('&');
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const key = eq >= 0 ? decodeQueryComponent(pair.slice(0, eq)) : decodeQueryComponent(pair);
+    const val = eq >= 0 ? decodeQueryComponent(pair.slice(eq + 1)) : '';
+    const existing = map.get(key);
+    if (existing) {
+      existing.push(val);
+    } else {
+      map.set(key, [val]);
+    }
+  }
+  return map;
+}
+
 export function parsePlanCallback(target: string, state: string, registeredId: string): CallbackGrant | undefined {
   if (!target.startsWith(CALLBACK + '?')) return undefined;
-  const query = new url.URLParams(target.slice(CALLBACK.length + 1));
-  if (query.getAll('state').length !== 1 || query.get('state') !== state) return undefined;
+  const query = parseQueryParamsMap(target.slice(CALLBACK.length + 1));
+  const states = query.get('state') || [];
+  if (states.length !== 1 || states[0] !== state) return undefined;
   if (query.has('error')) throw new Error('ChatGPT 登录已取消或未获授权');
-  const issued = query.get('client_id') || registeredId;
+  const clientIds = query.get('client_id') || [];
+  const codes = query.get('code') || [];
+  const issued = (clientIds.length > 0 && clientIds[0]) ? clientIds[0] : registeredId;
   if (!issued || issued === 'dynamic_agent_client' || !/^[A-Za-z0-9_-]{1,160}$/.test(issued) ||
-    (registeredId && registeredId !== issued) || query.getAll('client_id').length > 1 ||
-    query.getAll('code').length !== 1 || !query.get('code')) throw new Error('ChatGPT 授权回调无效');
-  return { code: query.get('code')!, clientId: issued };
+    (registeredId && registeredId !== issued) || clientIds.length > 1 ||
+    codes.length !== 1 || !codes[0]) throw new Error('ChatGPT 授权回调无效');
+  return { code: codes[0], clientId: issued };
 }
 
 export class ChatGptLogin {

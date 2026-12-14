@@ -14,12 +14,17 @@ export struct PdfPreviewSheet {
   @State statusTip: string = '';
 
   private controller: pdfViewManager.PdfController = new pdfViewManager.PdfController();
+  private disappeared: boolean = false;
+  private hasLoadedDoc: boolean = false;
 
   aboutToAppear(): void {
+    this.disappeared = false;
     this.loadPdf().catch(() => {});
   }
 
   aboutToDisappear(): void {
+    this.disappeared = true;
+    this.hasLoadedDoc = false;
     try {
       this.controller.releaseDocument();
     } catch (_) {
@@ -32,13 +37,24 @@ export struct PdfPreviewSheet {
       this.loadError = '未找到可用的本地 PDF 文件路径';
       return;
     }
+    if (this.hasLoadedDoc) {
+      try {
+        this.controller.releaseDocument();
+      } catch (_) {}
+      this.hasLoadedDoc = false;
+    }
     this.loading = true;
     this.loadError = '';
     try {
       const res = await this.controller.loadDocument(this.filePath, undefined, 0);
+      if (this.disappeared) {
+        try { this.controller.releaseDocument(); } catch (_) {}
+        return;
+      }
       if (res !== pdfService.ParseResult.PARSE_SUCCESS) {
         this.loadError = 'PDF 解析失败（状态码 ' + String(res) + '）';
       } else {
+        this.hasLoadedDoc = true;
         try {
           this.pageCount = this.controller.getPageCount();
         } catch (_) {
@@ -46,9 +62,12 @@ export struct PdfPreviewSheet {
         }
       }
     } catch (err) {
+      if (this.disappeared) return;
       this.loadError = (err as Error)?.message || '打开 PDF 失败';
     } finally {
-      this.loading = false;
+      if (!this.disappeared) {
+        this.loading = false;
+      }
     }
   }
 
@@ -130,53 +149,53 @@ export struct PdfPreviewSheet {
           .width('100%')
       }
 
-      if (this.loadError.length > 0) {
-        Column({ space: 10 }) {
-          Text(this.loadError)
-            .fontSize(13)
-            .fontColor($r('app.color.warning'))
-          Button('重试加载')
-            .type(ButtonType.Normal)
-            .height(34)
-            .fontSize(12)
-            .borderRadius(8)
-            .fontColor($r('app.color.on_accent'))
-            .backgroundColor($r('app.color.accent'))
-            .onClick(() => {
-              this.loadPdf().catch(() => {});
-            })
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-      } else {
-        Stack() {
-          PdfView({
-            controller: this.controller,
-            pageLayout: pdfService.PageLayout.LAYOUT_SINGLE,
-            isContinuous: true,
-            showScroll: true,
-            pageFit: pdfService.PageFit.FIT_WIDTH
-          })
-            .width('100%')
-            .height('100%')
+      Stack() {
+        PdfView({
+          controller: this.controller,
+          pageLayout: pdfService.PageLayout.LAYOUT_SINGLE,
+          isContinuous: true,
+          showScroll: true,
+          pageFit: pdfService.PageFit.FIT_WIDTH
+        })
+          .width('100%')
+          .height('100%')
+          .visibility(this.loadError.length > 0 ? Visibility.Hidden : Visibility.Visible)
 
-          if (this.loading) {
-            Column({ space: 8 }) {
-              LoadingProgress().width(28).height(28)
-              Text('正在加载 PDF 文档…')
-                .fontSize(12)
-                .fontColor($r('app.color.muted'))
-            }
-            .width('100%')
-            .height('100%')
-            .justifyContent(FlexAlign.Center)
-            .backgroundColor($r('app.color.canvas'))
+        if (this.loadError.length > 0) {
+          Column({ space: 10 }) {
+            Text(this.loadError)
+              .fontSize(13)
+              .fontColor($r('app.color.warning'))
+            Button('重试加载')
+              .type(ButtonType.Normal)
+              .height(34)
+              .fontSize(12)
+              .borderRadius(8)
+              .fontColor($r('app.color.on_accent'))
+              .backgroundColor($r('app.color.accent'))
+              .onClick(() => {
+                this.loadPdf().catch(() => {});
+              })
           }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor($r('app.color.canvas'))
+        } else if (this.loading) {
+          Column({ space: 8 }) {
+            LoadingProgress().width(28).height(28)
+            Text('正在加载 PDF 文档…')
+              .fontSize(12)
+              .fontColor($r('app.color.muted'))
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor($r('app.color.canvas'))
         }
-        .layoutWeight(1)
-        .width('100%')
       }
+      .layoutWeight(1)
+      .width('100%')
     }
     .width('100%')
     .height('100%')

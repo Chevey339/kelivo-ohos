@@ -156,9 +156,15 @@ export function accumulateToolDeltas(existing: PendingToolCall[], incoming: Tool
   const next = existing.slice();
   for (let i = 0; i < incoming.length; i++) {
     const d = incoming[i];
-    let found = next.find((item: PendingToolCall): boolean =>
-      (d.id && item.id === d.id) || item.index === d.index
-    );
+    let found: PendingToolCall | undefined = undefined;
+    if (d.id) {
+      found = next.find((item: PendingToolCall): boolean => item.id === d.id);
+      if (!found) {
+        found = next.find((item: PendingToolCall): boolean => !item.id && item.index === d.index);
+      }
+    } else {
+      found = next.find((item: PendingToolCall): boolean => item.index === d.index);
+    }
     if (!found) {
       found = { index: d.index, id: d.id || ('call_' + d.index + '_' + next.length), name: d.name || '', argsJson: '' };
       next.push(found);
@@ -245,12 +251,25 @@ export async function runAgentToolLoop(params: AgentLoopParams): Promise<AgentLo
         allCitations = mergeDeduplicatedCitations(allCitations, frag.citations);
       }
       if (frag.usage) {
-        stepUsage.promptTokens = frag.usage.promptTokens;
-        stepUsage.completionTokens = frag.usage.completionTokens;
-        stepUsage.cachedTokens = frag.usage.cachedTokens;
-        stepUsage.cacheWriteTokens = frag.usage.cacheWriteTokens;
-        stepUsage.reasoningTokens = frag.usage.reasoningTokens;
-        stepUsage.totalTokens = frag.usage.totalTokens;
+        if (frag.usage.promptTokens > 0 || !hasStepUsage) {
+          stepUsage.promptTokens = frag.usage.promptTokens;
+        }
+        if (frag.usage.completionTokens > 0 || !hasStepUsage) {
+          stepUsage.completionTokens = frag.usage.completionTokens;
+        }
+        if (frag.usage.cachedTokens > 0 || !hasStepUsage) {
+          stepUsage.cachedTokens = frag.usage.cachedTokens;
+        }
+        if (frag.usage.cacheWriteTokens !== undefined && frag.usage.cacheWriteTokens > 0) {
+          stepUsage.cacheWriteTokens = frag.usage.cacheWriteTokens;
+        }
+        if (frag.usage.reasoningTokens !== undefined && frag.usage.reasoningTokens > 0) {
+          stepUsage.reasoningTokens = frag.usage.reasoningTokens;
+        }
+        stepUsage.totalTokens = Math.max(
+          frag.usage.totalTokens,
+          stepUsage.promptTokens + stepUsage.completionTokens
+        );
         hasStepUsage = true;
       }
       params.onUpdate(totalText, totalReasoning, allToolRecords);

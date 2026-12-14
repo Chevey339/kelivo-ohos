@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { ImmersiveMaterialStyle } from '../core/ImmersiveMaterialStyle';
+import { applyProxyToHttpOptions } from '../core/ProxyRuntime';
 import { KelivoPageHeader, KelivoSectionHeader } from './KelivoChrome';
 
 interface GithubReleaseLatestResp {
@@ -37,7 +38,7 @@ export struct AboutPanel {
     this.updateStatusText = '正在检查上游版本...';
     const req = http.createHttp();
     try {
-      const resp = await req.request(UPSTREAM_LATEST_API, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: {
           'Accept': 'application/vnd.github+json',
@@ -46,8 +47,11 @@ export struct AboutPanel {
         expectDataType: http.HttpDataType.STRING,
         connectTimeout: 8000,
         readTimeout: 12000,
+        maxRedirects: 0,
         usingCache: false
-      });
+      };
+      applyProxyToHttpOptions(opts, UPSTREAM_LATEST_API);
+      const resp = await req.request(UPSTREAM_LATEST_API, opts);
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         this.updateStatusText = `检查失败（HTTP ${resp.responseCode}）`;
         return;

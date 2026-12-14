@@ -4,14 +4,17 @@ import {
   BackupScopeConfig,
   ChatMessage,
   Conversation,
+  MessageVersion,
   Persona,
   Provider,
   Workspace,
   defaultBackupScope,
+  isReservedVaultKeyRef,
   normalizeBackupScope,
   normalizeInstructionCards,
   normalizeProxyConfig,
   normalizeQuickPhrases,
+  normalizeTranslationPreferences,
   normalizeWorldBooks
 } from './Models';
 import { ParsedBackupData } from './BackupCodecTypes';
@@ -40,7 +43,10 @@ interface HarmonyBackupEnvelopeV2 {
 }
 
 function addRef(set: Set<string>, ref?: string): void {
-  if (ref && ref.trim().length > 0) set.add(ref.trim());
+  const clean = ref ? ref.trim() : '';
+  if (clean.length > 0 && !isReservedVaultKeyRef(clean)) {
+    set.add(clean);
+  }
 }
 
 export function collectSecretRefsForScope(ws: Workspace, rawScope?: BackupScopeConfig): string[] {
@@ -94,6 +100,63 @@ export function collectSecretRefsForScope(ws: Workspace, rawScope?: BackupScopeC
   return Array.from(refs);
 }
 
+function stripMessageAttachments(m: ChatMessage, keepAttachments: boolean): ChatMessage {
+  let nextVersions: MessageVersion[] | undefined = undefined;
+  if (m.versions && m.versions.length > 0) {
+    nextVersions = m.versions.map((v: MessageVersion): MessageVersion => ({
+      id: v.id,
+      text: v.text,
+      reasoning: v.reasoning,
+      reasoningSignature: v.reasoningSignature,
+      model: v.model,
+      createdAt: v.createdAt,
+      usage: v.usage,
+      finishUsage: v.finishUsage,
+      requestCount: v.requestCount,
+      firstResponseMs: v.firstResponseMs,
+      firstTokenMs: v.firstTokenMs,
+      providerId: v.providerId,
+      reasoningDurationMs: v.reasoningDurationMs,
+      toolCalls: v.toolCalls,
+      generatedImages: keepAttachments ? v.generatedImages : undefined,
+      sources: v.sources,
+      translation: v.translation
+    }));
+  }
+  let nextSnap: ChatMessage[] | undefined = undefined;
+  if (m.compressionSnapshot && m.compressionSnapshot.length > 0) {
+    nextSnap = m.compressionSnapshot.map((sm: ChatMessage): ChatMessage => stripMessageAttachments(sm, keepAttachments));
+  }
+  return {
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    model: m.model,
+    attachment: keepAttachments ? m.attachment : undefined,
+    attachments: keepAttachments ? m.attachments : undefined,
+    reasoning: m.reasoning,
+    reasoningSignature: m.reasoningSignature,
+    sources: m.sources,
+    createdAt: m.createdAt,
+    usage: m.usage,
+    finishUsage: m.finishUsage,
+    requestCount: m.requestCount,
+    firstResponseMs: m.firstResponseMs,
+    firstTokenMs: m.firstTokenMs,
+    providerId: m.providerId,
+    reasoningDurationMs: m.reasoningDurationMs,
+    toolCalls: m.toolCalls,
+    generatedImages: keepAttachments ? m.generatedImages : undefined,
+    quote: m.quote,
+    translation: m.translation,
+    versions: nextVersions,
+    activeVersion: m.activeVersion,
+    isSummary: m.isSummary,
+    compressedCount: m.compressedCount,
+    compressionSnapshot: nextSnap
+  };
+}
+
 function stripConversationAttachments(chats: Conversation[], keepAttachments: boolean): Conversation[] {
   const out: Conversation[] = [];
   for (let i = 0; i < chats.length; i++) {
@@ -101,29 +164,7 @@ function stripConversationAttachments(chats: Conversation[], keepAttachments: bo
     if (c.ephemeral) continue;
     const msgs: ChatMessage[] = [];
     for (let j = 0; j < c.messages.length; j++) {
-      const m = c.messages[j];
-      msgs.push({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        model: m.model,
-        attachment: keepAttachments ? m.attachment : undefined,
-        attachments: keepAttachments ? m.attachments : undefined,
-        reasoning: m.reasoning,
-        sources: m.sources,
-        createdAt: m.createdAt,
-        usage: m.usage,
-        reasoningDurationMs: m.reasoningDurationMs,
-        toolCalls: m.toolCalls,
-        generatedImages: keepAttachments ? m.generatedImages : undefined,
-        quote: m.quote,
-        translation: m.translation,
-        versions: m.versions,
-        activeVersion: m.activeVersion,
-        isSummary: m.isSummary,
-        compressedCount: m.compressedCount,
-        compressionSnapshot: m.compressionSnapshot
-      });
+      msgs.push(stripMessageAttachments(c.messages[j], keepAttachments));
     }
     out.push({
       id: c.id,
@@ -184,8 +225,11 @@ export function buildHarmonyBackupJson(
     generationParams: scope.settings ? ws.generationParams : undefined,
     modelDefaults: scope.settings ? ws.modelDefaults : undefined,
     scheduledTasks: scope.settings ? ws.scheduledTasks : undefined,
+    browserBookmarks: scope.settings ? ws.browserBookmarks : undefined,
     appearance: scope.settings ? ws.appearance : undefined,
     systemSettings: scope.settings ? ws.systemSettings : undefined,
+    translationPrefs: scope.settings ? ws.translationPrefs : undefined,
+    mediaTopics: scope.settings ? ws.mediaTopics : undefined,
     toolOverrides: scope.settings ? ws.toolOverrides : undefined,
     userName: scope.settings ? ws.userName : undefined,
     favoriteModels: scope.providers ? ws.favoriteModels : undefined
@@ -224,7 +268,16 @@ function parseSendableHarmonyBackupWorker(raw: string): lang.ISendable | null {
   return ArkJson.parseSendable(raw);
 }
 
-function materializeSendableJsonValue(val: Object | null | undefined): Object | null | undefined {
+const MAX_SENDABLE_JSON_DEPTH = 64;
+
+function isForbiddenJsonKey(k: string): boolean {
+  return k === '__proto__' || k === 'constructor' || k === 'prototype';
+}
+
+function materializeSendableJsonValue(val: Object | null | undefined, depth: number = 0): Object | null | undefined {
+  if (depth > MAX_SENDABLE_JSON_DEPTH) {
+    throw new Error('备份 JSON 嵌套层数超出限制');
+  }
   if (val === undefined || val === null) {
     return val;
   }
@@ -236,7 +289,7 @@ function materializeSendableJsonValue(val: Object | null | undefined): Object | 
     const arr = val as Object[];
     const out: Object[] = [];
     for (let i = 0; i < arr.length; i++) {
-      out.push(materializeSendableJsonValue(arr[i]) as Object);
+      out.push(materializeSendableJsonValue(arr[i], depth + 1) as Object);
     }
     return out as Object;
   }
@@ -244,7 +297,7 @@ function materializeSendableJsonValue(val: Object | null | undefined): Object | 
     const cArr = val as collections.Array<lang.ISendable | null | undefined>;
     const out: Object[] = [];
     for (let i = 0; i < cArr.length; i++) {
-      out.push(materializeSendableJsonValue(cArr[i] as Object | null | undefined) as Object);
+      out.push(materializeSendableJsonValue(cArr[i] as Object | null | undefined, depth + 1) as Object);
     }
     return out as Object;
   }
@@ -252,7 +305,8 @@ function materializeSendableJsonValue(val: Object | null | undefined): Object | 
     const cMap = val as collections.Map<string, lang.ISendable | null | undefined>;
     const out: Record<string, Object> = {};
     cMap.forEach((v: lang.ISendable | null | undefined, k: string): void => {
-      out[k] = materializeSendableJsonValue(v as Object | null | undefined) as Object;
+      if (isForbiddenJsonKey(k)) return;
+      out[k] = materializeSendableJsonValue(v as Object | null | undefined, depth + 1) as Object;
     });
     return out as Object;
   }
@@ -261,7 +315,8 @@ function materializeSendableJsonValue(val: Object | null | undefined): Object | 
   const keys = Object.keys(rec);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    out[k] = materializeSendableJsonValue(rec[k]) as Object;
+    if (isForbiddenJsonKey(k)) continue;
+    out[k] = materializeSendableJsonValue(rec[k], depth + 1) as Object;
   }
   return out as Object;
 }
@@ -284,6 +339,7 @@ function extractHarmonyBackupData(env: HarmonyBackupEnvelopeV2): ParsedBackupDat
       globalProxy: scope.settings && ws.globalProxy ? normalizeProxyConfig(ws.globalProxy, true) : undefined,
       memories: scope.memory ? (ws.memories || []) : undefined,
       userProfile: scope.memory ? (ws.userProfile || []) : undefined,
+      memoryTraces: scope.memory ? (ws.memoryTraces || []) : undefined,
       memorySettings: scope.memory ? ws.memorySettings : undefined,
       worldBooks: scope.worldBooks && ws.worldBooks ? normalizeWorldBooks(ws.worldBooks) : undefined,
       quickPhrases: scope.quickPhrases && ws.quickPhrases ? normalizeQuickPhrases(ws.quickPhrases) : undefined,
@@ -293,12 +349,15 @@ function extractHarmonyBackupData(env: HarmonyBackupEnvelopeV2): ParsedBackupDat
       workspaces: scope.workspaces ? (ws.workspaces || []) : undefined,
       envVars: scope.envVars ? (ws.envVars || []) : undefined,
       scheduledTasks: scope.settings ? ws.scheduledTasks : undefined,
+      browserBookmarks: scope.settings ? ws.browserBookmarks : undefined,
       tts: scope.speech ? ws.tts : undefined,
       asr: scope.speech ? ws.asr : undefined,
       generationParams: scope.settings ? ws.generationParams : undefined,
       modelDefaults: scope.settings ? ws.modelDefaults : undefined,
       appearance: scope.settings ? ws.appearance : undefined,
       systemSettings: scope.settings ? ws.systemSettings : undefined,
+      translationPrefs: scope.settings && ws.translationPrefs ? normalizeTranslationPreferences(ws.translationPrefs) : undefined,
+      mediaTopics: scope.settings ? ws.mediaTopics : undefined,
       toolOverrides: scope.settings ? ws.toolOverrides : undefined,
       favoriteModels: scope.providers ? ws.favoriteModels : undefined,
       userName: scope.settings ? ws.userName : undefined,
@@ -353,13 +412,17 @@ export function parseHarmonyBackupJson(raw: string): ParsedBackupData {
  */
 export async function parseHarmonyBackupJsonAsync(raw: string): Promise<ParsedBackupData> {
   if (isApi2601JsonSendableAvailable() && raw.length >= 1024) {
+    let plain: HarmonyBackupEnvelopeV2 | undefined = undefined;
     try {
       const sendableRoot = await taskpool.execute(parseSendableHarmonyBackupWorker, raw) as lang.ISendable | null;
       if (sendableRoot && typeof sendableRoot === 'object') {
-        const plain = materializeSendableJsonValue(sendableRoot as Object) as HarmonyBackupEnvelopeV2;
-        return extractHarmonyBackupData(plain);
+        plain = materializeSendableJsonValue(sendableRoot as Object) as HarmonyBackupEnvelopeV2;
       }
     } catch (_) {
+      plain = undefined;
+    }
+    if (plain) {
+      return extractHarmonyBackupData(plain);
     }
   }
   return parseHarmonyBackupJson(raw);

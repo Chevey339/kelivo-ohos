@@ -60,11 +60,11 @@ export function resolveGitHubSkillRawUrl(inputUrl: string): string {
   if (trimmed.length === 0) {
     return '';
   }
-  if (trimmed.indexOf('raw.githubusercontent.com/') >= 0) {
+  if (/^https:\/\/raw\.githubusercontent\.com\//i.test(trimmed)) {
     return trimmed.toLowerCase().endsWith('.md') ? trimmed : `${trimmed}/SKILL.md`;
   }
   const ghPrefix = 'https://github.com/';
-  if (!trimmed.startsWith(ghPrefix)) {
+  if (!trimmed.toLowerCase().startsWith(ghPrefix)) {
     return trimmed;
   }
   const rest = trimmed.slice(ghPrefix.length);

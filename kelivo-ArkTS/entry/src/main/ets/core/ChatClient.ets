@@ -14,6 +14,7 @@ import {
   ReasoningEffort,
   RequestLogEntry,
   checkEndpoint,
+  checkFullEndpointUrl,
   defaultModelSpec,
   extractUrlHost,
   findProviderModelSpec,
@@ -33,7 +34,27 @@ import {
   parseImageGenResponse,
   parseRichReply
 } from './Protocol';
+import {
+  ResolvedProxySelection,
+  applyProxyToHttpOptions,
+  buildHttpProxy,
+  getGlobalHttpProxy,
+  parseProxyExclusionList,
+  resolveEffectiveProxy,
+  setGlobalHttpProxy,
+  shouldBypassProxy
+} from './ProxyRuntime';
 export { resolveEffectiveApiKey } from './Models';
+export {
+  ResolvedProxySelection,
+  applyProxyToHttpOptions,
+  buildHttpProxy,
+  getGlobalHttpProxy,
+  parseProxyExclusionList,
+  resolveEffectiveProxy,
+  setGlobalHttpProxy,
+  shouldBypassProxy
+} from './ProxyRuntime';
 
 interface ModelEntry { slug?: string; visibility?: string; display_name?: string; id?: string; name?: string; type?: string; supportedGenerationMethods?: string[] }
 interface ModelPage { data?: ModelEntry[]; models?: ModelEntry[]; nextPageToken?: string; has_more?: boolean; last_id?: string }
@@ -68,21 +89,27 @@ class HttpStatusError extends Error {
   }
 }
 
-function statusError(status: number, body: string): HttpStatusError {
-  let detail = '';
-  try {
-    detail = (JSON.parse(body) as ApiErrorEnvelope).error?.message?.slice(0, 400) || '';
-  } catch (_) {}
-  if (!detail && body.trim()) {
-    detail = body.trim().slice(0, 240);
+function scrubSecretText(text: string, secret?: string): string {
+  let out = text || '';
+  const cleanSecret = (secret || '').trim();
+  if (cleanSecret.length >= 8) {
+    out = out.split(cleanSecret).join('***');
   }
-  return new HttpStatusError(status, '服务商返回 HTTP ' + status + (detail ? ' · ' + detail : ''), body);
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}/gi, '$1***');
+  out = out.replace(/\bsk-[A-Za-z0-9_\-]{12,}/g, 'sk-***');
+  return out;
 }
 
-export interface ResolvedProxySelection {
-  proxy: ProxyConfig;
-  password: string;
-  source: 'provider' | 'global';
+function statusError(status: number, body: string, activeSecret?: string): HttpStatusError {
+  const safeBody = scrubSecretText(body, activeSecret);
+  let detail = '';
+  try {
+    detail = scrubSecretText((JSON.parse(safeBody) as ApiErrorEnvelope).error?.message?.slice(0, 400) || '', activeSecret);
+  } catch (_) {}
+  if (!detail && safeBody.trim()) {
+    detail = safeBody.trim().slice(0, 240);
+  }
+  return new HttpStatusError(status, '服务商返回 HTTP ' + status + (detail ? ' · ' + detail : ''), safeBody);
 }
 
 export interface ProxyTestResult {
@@ -90,180 +117,6 @@ export interface ProxyTestResult {
   status: number;
   elapsedMs: number;
   error: string;
-}
-
-let globalHttpProxyConfig: ProxyConfig | undefined = undefined;
-let globalHttpProxyPassword: string = '';
-
-export function setGlobalHttpProxy(proxy?: ProxyConfig, password: string = ''): void {
-  globalHttpProxyConfig = proxy ? normalizeProxyConfig(proxy, true) : undefined;
-  globalHttpProxyPassword = password || '';
-}
-
-export function getGlobalHttpProxy(): ProxyConfig | undefined {
-  return globalHttpProxyConfig;
-}
-
-function normalizeBypassHost(host: string): string {
-  let h = host.trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']') && h.length > 2) {
-    h = h.slice(1, h.length - 1);
-  }
-  const zoneIdx = h.indexOf('%');
-  if (zoneIdx > 0) {
-    h = h.slice(0, zoneIdx);
-  }
-  if (h.endsWith('.')) {
-    h = h.slice(0, h.length - 1);
-  }
-  return h;
-}
-
-function parseIpv4Uint32(ip: string): number | undefined {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return undefined;
-  let value = 0;
-  for (let i = 0; i < 4; i++) {
-    if (!/^\d{1,3}$/.test(parts[i])) return undefined;
-    const oct = Number(parts[i]);
-    if (!Number.isInteger(oct) || oct < 0 || oct > 255) return undefined;
-    value = ((value * 256) + oct) >>> 0;
-  }
-  return value;
-}
-
-export function shouldBypassProxy(urlOrHost: string, bypassRules?: string): boolean {
-  if (!bypassRules || bypassRules.trim().length === 0) return false;
-  const rawHost = urlOrHost.includes('://') || urlOrHost.includes('/')
-    ? extractUrlHost(urlOrHost)
-    : urlOrHost;
-  const h = normalizeBypassHost(rawHost);
-  if (!h) return false;
-
-  const rules = bypassRules.split(/[,;\s]+/);
-  const hIpv4 = parseIpv4Uint32(h);
-  for (let i = 0; i < rules.length; i++) {
-    const r = rules[i].trim().toLowerCase();
-    if (!r) continue;
-    if (r === '*') return true;
-    const slashIdx = r.indexOf('/');
-    if (slashIdx > 0 && hIpv4 !== undefined) {
-      const netStr = r.slice(0, slashIdx);
-      const prefixStr = r.slice(slashIdx + 1);
-      const netIp = parseIpv4Uint32(netStr);
-      const prefix = /^\d+$/.test(prefixStr) ? Number(prefixStr) : -1;
-      if (netIp !== undefined && prefix >= 0 && prefix <= 32) {
-        const mask = prefix === 0 ? 0 : ((0xFFFFFFFF << (32 - prefix)) >>> 0);
-        if (((hIpv4 & mask) >>> 0) === ((netIp & mask) >>> 0)) {
-          return true;
-        }
-        continue;
-      }
-    }
-    if (r.startsWith('*.') && r.length > 2) {
-      const suffix = normalizeBypassHost(r.slice(2));
-      if (suffix && (h === suffix || h.endsWith('.' + suffix))) {
-        return true;
-      }
-      continue;
-    }
-    if (r.startsWith('.') && r.length > 1) {
-      const suffix = normalizeBypassHost(r.slice(1));
-      if (suffix && (h === suffix || h.endsWith('.' + suffix))) {
-        return true;
-      }
-      continue;
-    }
-    if (normalizeBypassHost(r) === h) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function parseProxyExclusionList(bypassRules?: string): string[] {
-  if (!bypassRules || bypassRules.trim().length === 0) return [];
-  const out: string[] = [];
-  const rules = bypassRules.split(/[,;\s]+/);
-  for (let i = 0; i < rules.length; i++) {
-    const r = rules[i].trim();
-    if (!r || r === '*') continue;
-    if (r.includes('/') || r.startsWith('*.')) continue;
-    out.push(r.startsWith('.') ? r.slice(1) : r);
-  }
-  return out;
-}
-
-export function resolveEffectiveProxy(
-  proxy?: ProxyConfig,
-  password?: string,
-  targetUrl?: string
-): ResolvedProxySelection | undefined {
-  if (proxy && proxy.enabled && proxy.host && proxy.host.trim().length > 0 && proxy.port > 0) {
-    if (targetUrl && proxy.bypass && shouldBypassProxy(targetUrl, proxy.bypass)) {
-      return undefined;
-    }
-    return {
-      proxy: normalizeProxyConfig(proxy),
-      password: password || '',
-      source: 'provider'
-    };
-  }
-  if (globalHttpProxyConfig && globalHttpProxyConfig.enabled &&
-    globalHttpProxyConfig.host.trim().length > 0 && globalHttpProxyConfig.port > 0) {
-    if (targetUrl && shouldBypassProxy(targetUrl, globalHttpProxyConfig.bypass)) {
-      return undefined;
-    }
-    return {
-      proxy: globalHttpProxyConfig,
-      password: globalHttpProxyPassword,
-      source: 'global'
-    };
-  }
-  return undefined;
-}
-
-function buildDirectHttpProxyConfig(proxy: ProxyConfig, password?: string): http.HttpProxy {
-  const cfg: http.HttpProxy = {
-    host: proxy.host.trim(),
-    port: proxy.port,
-    exclusionList: parseProxyExclusionList(proxy.bypass)
-  };
-  if (proxy.username && proxy.username.trim().length > 0) {
-    cfg.username = proxy.username.trim();
-    cfg.password = password || '';
-  }
-  return cfg;
-}
-
-export function buildHttpProxy(proxy?: ProxyConfig, password?: string, targetUrl?: string): http.HttpProxy | undefined {
-  const resolved = resolveEffectiveProxy(proxy, password, targetUrl);
-  if (!resolved || resolved.proxy.type === 'socks5') return undefined;
-  return buildDirectHttpProxyConfig(resolved.proxy, resolved.password);
-}
-
-export function applyProxyToHttpOptions(
-  opts: http.HttpRequestOptions,
-  targetUrl?: string,
-  proxy?: ProxyConfig,
-  password?: string
-): void {
-  const resolved = resolveEffectiveProxy(proxy, password, targetUrl);
-  if (!resolved) return;
-  if (resolved.proxy.type === 'socks5') {
-    const sCfg: http.Socks5Proxy = {
-      host: resolved.proxy.host.trim(),
-      port: resolved.proxy.port,
-      exclusionList: parseProxyExclusionList(resolved.proxy.bypass)
-    };
-    if (resolved.proxy.username && resolved.proxy.username.trim().length > 0) {
-      sCfg.username = resolved.proxy.username.trim();
-      sCfg.password = resolved.password || '';
-    }
-    opts.usingSocks5Proxy = sCfg;
-    return;
-  }
-  opts.usingProxy = buildDirectHttpProxyConfig(resolved.proxy, resolved.password);
 }
 
 export async function testProxyConnection(
@@ -341,7 +194,11 @@ export async function testProxyConnection(
 }
 
 export function redactUrlSecrets(url: string): string {
-  return url.replace(/([?&](?:key|api_key|token|access_token)=)[^&]+/gi, '$1***');
+  const maskedAuth = url.replace(/^(https?:\/\/)[^\/@]+@/i, '$1***@');
+  return maskedAuth.replace(
+    /([?&](?:key|api_key|apikey|token|access_token|secret|password|auth|x-amz-signature|x-amz-security-token)=)[^&#]+/gi,
+    '$1***'
+  );
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -394,13 +251,13 @@ export async function fetchModels(provider: Provider, key: string, proxyPassword
         expectDataType: http.HttpDataType.STRING,
         connectTimeout: 15000,
         readTimeout: 25000,
-        maxRedirects: 5,
+        maxRedirects: 0,
         usingCache: false
       };
       applyProxyToHttpOptions(opts, next, provider.proxy, proxyPassword);
       const response = await req.request(next, opts);
       const raw = response.result as string;
-      if (response.responseCode < 200 || response.responseCode >= 300) throw statusError(response.responseCode, raw);
+      if (response.responseCode < 200 || response.responseCode >= 300) throw statusError(response.responseCode, raw, effectiveKey);
       const page = JSON.parse(raw) as ModelPage;
       const items = page.data ?? page.models;
       if (!Array.isArray(items)) throw new Error('服务商没有返回模型列表，可手动填写模型 ID。');
@@ -418,7 +275,12 @@ export async function fetchModels(provider: Provider, key: string, proxyPassword
   return Array.from(new Set(names)).sort();
 }
 
-export async function fetchOllamaCapabilities(baseUrl: string, modelId: string, proxy?: ProxyConfig): Promise<ModelSpec> {
+export async function fetchOllamaCapabilities(
+  baseUrl: string,
+  modelId: string,
+  proxy?: ProxyConfig,
+  proxyPassword?: string
+): Promise<ModelSpec> {
   const spec = defaultModelSpec(modelId);
   const root = checkEndpoint(baseUrl).replace(/\/v1$/, '');
   const req = http.createHttp();
@@ -430,9 +292,10 @@ export async function fetchOllamaCapabilities(baseUrl: string, modelId: string, 
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 8000,
       readTimeout: 10000,
+      maxRedirects: 0,
       usingCache: false
     };
-    applyProxyToHttpOptions(opts, root + '/api/show', proxy);
+    applyProxyToHttpOptions(opts, root + '/api/show', proxy, proxyPassword);
     const resp = await req.request(root + '/api/show', opts);
     if (resp.responseCode >= 200 && resp.responseCode < 300) {
       const parsed = JSON.parse(resp.result as string) as OllamaShowResp;
@@ -510,7 +373,7 @@ export async function fetchOpenCodeGoUsage(key: string, proxy?: ProxyConfig, pas
 }
 
 export function providerBalanceUrl(baseUrl: string, customUrl?: string): string {
-  if (customUrl?.trim()) return customUrl.trim();
+  if (customUrl?.trim()) return checkFullEndpointUrl(customUrl.trim());
   const host = extractUrlHost(baseUrl);
   if (host === 'api.deepseek.com') return 'https://api.deepseek.com/user/balance';
   if (host === 'api.siliconflow.cn') return 'https://api.siliconflow.cn/v1/user/info';
@@ -628,12 +491,13 @@ export async function fetchProviderBalance(provider: Provider, key: string, prox
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 10000,
       readTimeout: 15000,
+      maxRedirects: 0,
       usingCache: false
     };
     applyProxyToHttpOptions(opts, url, provider.proxy, proxyPassword);
     const resp = await req.request(url, opts);
     const raw = resp.result as string;
-    if (resp.responseCode < 200 || resp.responseCode >= 300) throw statusError(resp.responseCode, raw);
+    if (resp.responseCode < 200 || resp.responseCode >= 300) throw statusError(resp.responseCode, raw, effectiveKey);
     if (provider.balanceResultPath && provider.balanceResultPath.trim().length > 0) {
       return parseProviderBalanceExpression(raw, provider.balanceResultPath);
     }
@@ -879,7 +743,7 @@ export class ChatStream {
           connectTimeout: 20000,
           readTimeout: 120000,
           usingCache: false,
-          maxRedirects: (call.planClient || call.openCodeGoSession) ? 0 : 5
+          maxRedirects: 0
         };
         applyProxyToHttpOptions(reqOpts, call.address, options?.proxy, options?.proxyPassword);
         req.requestInStream(call.address, reqOpts)
@@ -986,12 +850,13 @@ export async function generateImages(
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 20000,
       readTimeout: 90000,
+      maxRedirects: 0,
       usingCache: false
     };
     applyProxyToHttpOptions(opts, call.address, provider.proxy, proxyPassword);
     const resp = await req.request(call.address, opts);
     const raw = resp.result as string;
-    if (resp.responseCode < 200 || resp.responseCode >= 300) throw statusError(resp.responseCode, raw);
+    if (resp.responseCode < 200 || resp.responseCode >= 300) throw statusError(resp.responseCode, raw, effectiveKey);
     const images = parseImageGenResponse(raw, provider.family);
     if (!images.length) throw new Error('模型未返回图片数据');
     return images;

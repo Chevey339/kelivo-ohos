@@ -1,31 +1,17 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
-import { http } from '@kit.NetworkKit';
 import { readFileHandleBytes } from './AttachmentStore';
 import { SkillRecord } from './Models';
 import { parseSkillMarkdown, resolveGitHubSkillRawUrl } from './SkillsParser';
 import { newId } from './Storage';
 import { ToolExecutionOutput } from './ToolLoop';
 import { RegisteredTool } from './ToolRegistry';
+import { fetchWebPage } from './WebSearch';
 import { extractZipEntryText, listZipEntries } from './ZipReader';
 
 async function httpGetText(url: string): Promise<string> {
-  const req = http.createHttp();
-  try {
-    const resp = await req.request(url, {
-      method: http.RequestMethod.GET,
-      expectDataType: http.HttpDataType.STRING,
-      connectTimeout: 12000,
-      readTimeout: 15000
-    });
-    if (resp.responseCode < 200 || resp.responseCode >= 300) {
-      throw new Error(`HTTP ${resp.responseCode}`);
-    }
-    return typeof resp.result === 'string' ? resp.result : JSON.stringify(resp.result);
-  } finally {
-    req.destroy();
-  }
+  return fetchWebPage(url, 256 * 1024, 0);
 }
 
 export function createSkillFromMarkdown(
@@ -81,17 +67,29 @@ export async function importSkillsFromPicker(ctx: common.UIAbilityContext): Prom
     const uri = uris[i];
     const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
     try {
+      const fileSize = (await fs.stat(file.fd)).size;
+      if (fileSize > 16 * 1024 * 1024) {
+        throw new Error('Skill 文件超过 16 MiB 上限');
+      }
       const bytes = await readFileHandleBytes(file);
       const lower = uri.toLowerCase();
       if (lower.endsWith('.zip')) {
         const entries = listZipEntries(bytes);
-        for (let j = 0; j < entries.length; j++) {
-          const entryName = entries[j].name;
+        let totalExtractedChars = 0;
+        let importedCount = 0;
+        for (let j = 0; j < entries.length && importedCount < 50; j++) {
+          const entry = entries[j];
+          const entryName = entry.name;
           const base = entryName.split('/').pop()?.toLowerCase() || '';
           if (base === 'skill.md' || entryName.toLowerCase().endsWith('.md')) {
+            if (entry.size > 1024 * 1024 || totalExtractedChars > 4 * 1024 * 1024) {
+              continue;
+            }
             try {
               const text = await extractZipEntryText(bytes, entryName);
               if (text.trim().length > 0) {
+                totalExtractedChars += text.length;
+                importedCount++;
                 const folderName = entryName.split('/').slice(-2, -1)[0] || base.replace(/\.md$/i, '');
                 imported.push(createSkillFromMarkdown(text, 'local', undefined, folderName));
               }

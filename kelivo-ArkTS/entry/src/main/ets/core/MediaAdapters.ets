@@ -3,6 +3,7 @@ import { util } from '@kit.ArkTS';
 import { http } from '@kit.NetworkKit';
 import { HeaderEntry, Provider, resolveEffectiveApiKey } from './Models';
 import { applyProxyToHttpOptions, completeOnce } from './ChatClient';
+import { fetchValidatedBinaryResource } from './WebSearch';
 import { buildProviderHeaders, resolveEndpointUrl } from './Protocol';
 import {
   MediaAdapterFamily,
@@ -135,7 +136,9 @@ async function writeMediaBytes(
     while (offset < bytes.length) {
       const slice = bytes.buffer.slice(bytes.byteOffset + offset, bytes.byteOffset + bytes.length);
       const written = await fs.write(file.fd, slice);
-      if (written <= 0) break;
+      if (written <= 0) {
+        throw new Error('写入媒体文件失败');
+      }
       offset += written;
     }
     await fs.fsync(file.fd);
@@ -231,6 +234,7 @@ async function httpJsonRequest(
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 25000,
       readTimeout: timeoutMs,
+      maxRedirects: 0,
       usingCache: false
     };
     applyProxyToHttpOptions(opts, url, provider.proxy, proxyPassword);
@@ -254,8 +258,8 @@ async function downloadMediaToFile(
   url: string,
   filesDir: string,
   kind: MediaMode,
-  provider: Provider,
-  proxyPassword?: string,
+  _provider: Provider,
+  _proxyPassword?: string,
   extraHeaders?: Record<string, string>,
   width?: number,
   height?: number,
@@ -265,46 +269,27 @@ async function downloadMediaToFile(
   if (dataUri) {
     return saveBase64Media(filesDir, dataUri.b64, dataUri.mime, kind, width, height, durationSeconds);
   }
-  const client = http.createHttp();
-  try {
-    const headers: Record<string, string> = extraHeaders ? cloneHeaderMap(extraHeaders) : {};
-    const opts: http.HttpRequestOptions = {
-      method: http.RequestMethod.GET,
-      header: headers,
-      expectDataType: http.HttpDataType.ARRAY_BUFFER,
-      connectTimeout: 25000,
-      readTimeout: 180000,
-      usingCache: false
-    };
-    applyProxyToHttpOptions(opts, url, provider.proxy, proxyPassword);
-    const resp = await client.request(url, opts);
-    if (resp.responseCode < 200 || resp.responseCode >= 300) {
-      throw new Error(`下载媒体失败 (HTTP ${resp.responseCode})`);
-    }
-    const buf = resp.result as ArrayBuffer;
-    const bytes = new Uint8Array(buf);
-    const headerRec = asRecord(resp.header as Object);
-    let contentType = asString(headerRec?.['content-type']) || asString(headerRec?.['Content-Type']);
-    if (contentType.includes(';')) {
-      contentType = contentType.split(';')[0].trim();
-    }
-    if (!contentType) {
-      contentType = kind === 'video' ? 'video/mp4' : 'image/png';
-    }
-    const filePath = await writeMediaBytes(filesDir, bytes, contentType, kind);
-    return {
-      id: util.generateRandomUUID(true),
-      kind,
-      mime: contentType,
-      filePath,
-      remoteUrl: url,
-      width,
-      height,
-      durationSeconds
-    };
-  } finally {
-    client.destroy();
-  }
+  const allowedPrefixes: string[] = kind === 'video'
+    ? ['video/', 'application/octet-stream']
+    : ['image/', 'application/octet-stream'];
+  const fetched = await fetchValidatedBinaryResource(
+    url,
+    50 * 1024 * 1024,
+    allowedPrefixes,
+    extraHeaders ? cloneHeaderMap(extraHeaders) : undefined
+  );
+  const contentType = fetched.contentType || (kind === 'video' ? 'video/mp4' : 'image/png');
+  const filePath = await writeMediaBytes(filesDir, fetched.bytes, contentType, kind);
+  return {
+    id: util.generateRandomUUID(true),
+    kind,
+    mime: contentType,
+    filePath,
+    remoteUrl: fetched.finalUrl,
+    width,
+    height,
+    durationSeconds
+  };
 }
 
 function mergeCustomHeaders(base: Record<string, string>, entries?: HeaderEntry[]): Record<string, string> {
@@ -809,10 +794,10 @@ async function runOpenAiVideo(
       const directUrl = asString(poll['url']) || asString(poll['video_url']);
       const dlUrl = directUrl || `${base}/videos/${encodeURIComponent(taskId)}/content`;
       const dlHeaders: Record<string, string> = {};
-      if (!directUrl && effectiveKey) {
-        dlHeaders['Authorization'] = `Bearer ${effectiveKey}`;
+      if (!directUrl) {
+        if (effectiveKey) dlHeaders['Authorization'] = `Bearer ${effectiveKey}`;
+        mergeCustomHeaders(dlHeaders, req.provider.customHeaders);
       }
-      mergeCustomHeaders(dlHeaders, req.provider.customHeaders);
       const item = await downloadMediaToFile(
         dlUrl, req.filesDir, 'video', req.provider, req.proxyPassword, dlHeaders,
         req.params.width, req.params.height, req.params.durationSeconds
@@ -857,6 +842,13 @@ async function runGeminiVeo(
   const pollUrl = opName.startsWith('http')
     ? opName
     : `${origin}/${opName.startsWith('v1') ? opName : 'v1beta/' + opName.replace(/^\/+/, '')}`;
+  const isSameGeminiOrigin = (target: string): boolean => {
+    const m = target.trim().match(/^(https?:\/\/[^\/]+)/i);
+    return !!m && m[1].toLowerCase() === origin.toLowerCase();
+  };
+  if (opName.startsWith('http') && !isSameGeminiOrigin(pollUrl)) {
+    throw new Error('Veo 轮询地址与当前服务商不同源，已拒绝携带凭据请求');
+  }
   for (let attempt = 0; attempt < 160; attempt++) {
     if (req.isCancelled?.()) throw new Error('已取消生成任务');
     await sleepMs(3000);
@@ -876,7 +868,9 @@ async function runGeminiVeo(
         const uri = asString(videoObj?.['uri']);
         if (uri) {
           const dlHeaders: Record<string, string> = {};
-          if (effectiveKey) dlHeaders['x-goog-api-key'] = effectiveKey;
+          if (effectiveKey && isSameGeminiOrigin(uri)) {
+            dlHeaders['x-goog-api-key'] = effectiveKey;
+          }
           outputs.push(await downloadMediaToFile(
             uri, req.filesDir, 'video', req.provider, req.proxyPassword, dlHeaders,
             req.params.width, req.params.height, req.params.durationSeconds

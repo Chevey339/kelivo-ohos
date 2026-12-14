@@ -58,7 +58,7 @@ export function buildDeviceTools(): RegisteredTool[] {
           '{"type":"object","properties":{"action":{"type":"string","enum":["read","write"],"description":"read 读取剪贴板，write 写入剪贴板"},"text":{"type":"string","description":"write 时要复制的文本"}},"required":["action"]}'
       },
       source: 'device',
-      requiresApproval: false
+      requiresApproval: true
     },
     {
       declaration: {
@@ -108,7 +108,7 @@ export function buildDeviceTools(): RegisteredTool[] {
           '{"type":"object","properties":{"days_ahead":{"type":"integer","description":"查询未来多少天，默认 7"},"keyword":{"type":"string","description":"按日程标题过滤"}}}'
       },
       source: 'device',
-      requiresApproval: false
+      requiresApproval: true
     },
     {
       declaration: {
@@ -229,7 +229,10 @@ export async function executeDeviceTool(
     if (toolName === 'read_chat_context') {
       const mode = String(args['mode'] || 'messages');
       const limit = Math.max(1, Math.min(40, Number(args['limit'] || 12)));
-      const allChats = bridge.getConversations();
+      const activeChat = bridge.getActiveConversation();
+      const allChats = bridge.getConversations().filter((c: Conversation): boolean =>
+        !c.ephemeral && (!activeChat || c.personaId === activeChat.personaId || c.id === activeChat.id)
+      );
       if (mode === 'conversations') {
         const lines = allChats.slice(0, limit).map((c: Conversation): string =>
           `- id=${c.id} | ${c.title} | ${c.messages.length}条 | ${new Date(c.updated).toLocaleString()}`
@@ -239,7 +242,7 @@ export async function executeDeviceTool(
       const cid = typeof args['conversation_id'] === 'string' ? (args['conversation_id'] as string) : '';
       const target = cid.length > 0
         ? allChats.find((c: Conversation): boolean => c.id === cid)
-        : bridge.getActiveConversation();
+        : activeChat;
       if (!target) {
         return { text: '未找到指定会话' };
       }
@@ -249,7 +252,7 @@ export async function executeDeviceTool(
     }
 
     if (toolName === 'calendar_query') {
-      const perms: Permissions[] = ['ohos.permission.READ_CALENDAR', 'ohos.permission.WRITE_CALENDAR'];
+      const perms: Permissions[] = ['ohos.permission.READ_CALENDAR'];
       const granted = await requestRuntimePermissions(bridge.hostContext, perms);
       if (!granted) {
         return { text: '用户未授予日历权限，无法查询日程。', isError: true };

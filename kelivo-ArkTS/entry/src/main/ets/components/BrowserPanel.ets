@@ -5,6 +5,7 @@ import { BrowserBookmark, LocalWorkspace } from '../core/Models';
 import { WebBlankScreenEvent, WebBlankScreenModifier } from '../core/RuntimeDiagnostics';
 import { openInDefaultBrowser } from '../core/SystemBridge';
 import { newId } from '../core/Storage';
+import { validateWebFetchUrl } from '../core/WebSearch';
 
 @Component
 export struct BrowserPanel {
@@ -41,6 +42,27 @@ export struct BrowserPanel {
     this.manager.onTabsChanged = () => {
       this.syncFromManager();
     };
+  }
+
+  aboutToDisappear(): void {
+    this.manager.onTabsChanged = undefined;
+    for (let i = 0; i < this.manager.tabs.length; i++) {
+      this.manager.tabs[i].attached = false;
+    }
+  }
+
+  private shouldBlockWebUrl(rawUrl: string): boolean {
+    const trimmed = (rawUrl || '').trim();
+    if (!trimmed || trimmed === 'about:blank' || trimmed.startsWith('https://kelivo.local/') || trimmed.startsWith('data:')) {
+      return false;
+    }
+    try {
+      validateWebFetchUrl(trimmed);
+      return false;
+    } catch (_) {
+      this.statusTip = '已拦截不安全或内网页面导航';
+      return true;
+    }
   }
 
   private syncFromManager(): void {
@@ -334,48 +356,7 @@ export struct BrowserPanel {
         .backgroundColor('#14D93838')
       }
 
-      if (this.showBookmarks) {
-        List({ space: 6 }) {
-          ForEach(this.bookmarks, (bm: BrowserBookmark) => {
-            ListItem() {
-              Row({ space: 8 }) {
-                Column({ space: 2 }) {
-                  Text(bm.title)
-                    .fontSize(13)
-                    .fontColor($r('app.color.ink'))
-                  Text(bm.url)
-                    .fontSize(11)
-                    .fontColor($r('app.color.muted'))
-                    .maxLines(1)
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
-                .onClick(async () => {
-                  this.addressBarText = bm.url;
-                  this.showBookmarks = false;
-                  await this.goAddress();
-                })
-
-                Button('删')
-                  .type(ButtonType.Normal)
-                  .height(26)
-                  .fontSize(11)
-                  .fontColor($r('app.color.warning'))
-                  .backgroundColor($r('app.color.canvas'))
-                  .onClick(async () => {
-                    await this.onSaveBookmarks(this.bookmarks.filter((item: BrowserBookmark): boolean => item.id !== bm.id));
-                  })
-              }
-              .padding(10)
-              .backgroundColor($r('app.color.surface'))
-              .borderRadius(10)
-              .width('100%')
-            }
-          }, (bm: BrowserBookmark) => bm.id)
-        }
-        .layoutWeight(1)
-        .width('100%')
-      } else {
+      Stack() {
         Stack() {
           ForEach(this.tabList, (tab: BrowserTab) => {
             Web({
@@ -385,6 +366,10 @@ export struct BrowserPanel {
               .javaScriptAccess(true)
               .domStorageAccess(true)
               .attributeModifier(this.webBlankModifier)
+              .onLoadIntercept((ev: OnLoadInterceptEvent): boolean => {
+                const reqUrl = ev.data ? ev.data.getRequestUrl() : '';
+                return this.shouldBlockWebUrl(reqUrl);
+              })
               .onControllerAttached(() => {
                 tab.attached = true;
                 if (tab.htmlContent.length > 0) {
@@ -392,6 +377,9 @@ export struct BrowserPanel {
                     tab.controller.loadData(tab.htmlContent, 'text/html', 'UTF-8', 'https://kelivo.local/');
                   } catch (_) {}
                 }
+              })
+              .onDisAppear(() => {
+                tab.attached = false;
               })
               .onPageBegin((ev) => {
                 if (tab.id === this.activeId) {
@@ -415,11 +403,58 @@ export struct BrowserPanel {
               .visibility(tab.id === this.activeId ? Visibility.Visible : Visibility.Hidden)
           }, (tab: BrowserTab) => tab.id)
         }
-        .layoutWeight(1)
         .width('100%')
+        .height('100%')
         .borderRadius(10)
         .clip(true)
+        .visibility(this.showBookmarks ? Visibility.Hidden : Visibility.Visible)
+
+        if (this.showBookmarks) {
+          List({ space: 6 }) {
+            ForEach(this.bookmarks, (bm: BrowserBookmark) => {
+              ListItem() {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(bm.title)
+                      .fontSize(13)
+                      .fontColor($r('app.color.ink'))
+                    Text(bm.url)
+                      .fontSize(11)
+                      .fontColor($r('app.color.muted'))
+                      .maxLines(1)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                  .onClick(async () => {
+                    this.addressBarText = bm.url;
+                    this.showBookmarks = false;
+                    await this.goAddress();
+                  })
+
+                  Button('删')
+                    .type(ButtonType.Normal)
+                    .height(26)
+                    .fontSize(11)
+                    .fontColor($r('app.color.warning'))
+                    .backgroundColor($r('app.color.canvas'))
+                    .onClick(async () => {
+                      await this.onSaveBookmarks(this.bookmarks.filter((item: BrowserBookmark): boolean => item.id !== bm.id));
+                    })
+                }
+                .padding(10)
+                .backgroundColor($r('app.color.surface'))
+                .borderRadius(10)
+                .width('100%')
+              }
+            }, (bm: BrowserBookmark) => bm.id)
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor($r('app.color.canvas'))
+        }
       }
+      .layoutWeight(1)
+      .width('100%')
     }
     .width('100%')
     .height('100%')

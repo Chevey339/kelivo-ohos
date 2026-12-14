@@ -130,7 +130,7 @@ export struct MessageTokenFooterView {
     }
     if (this.placementMode === 'inline') return false;
     if (configured === 'hoverOnly') {
-      return this.revealedByHover || this.showDetailSheet;
+      return this.revealedByHover;
     }
     return true;
   }
@@ -242,49 +242,42 @@ export struct MessageTokenFooterView {
   }
 
   build() {
-    if (this.isVisibleForPlacement() && buildTokenFooterChips(this.msg, this.appearance, this.priceRate).length > 0) {
-      Row({ space: 6 }) {
-        ForEach(buildTokenFooterChips(this.msg, this.appearance, this.priceRate), (chip: FooterChipData, idx: number) => {
-          Text(chip.label)
-            .fontSize(10)
-            .fontColor(chip.key === 'cost' || chip.key === 'cached' ? $r('app.color.accent') : $r('app.color.muted'))
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(6)
-            .backgroundColor($r('app.color.panel'))
-        }, (chip: FooterChipData, idx: number): string => chip.key + '_' + idx + '_' + chip.label)
-      }
-      .padding({ top: 2, bottom: 2 })
-      .onClick(() => {
-        this.showDetailSheet = true;
-      })
-      .bindSheet(
-        this.showDetailSheet,
-        this.detailSheetBuilder(),
-        ImmersiveMaterialStyle.detailSheetOptions(
-          this.immersiveLightEnabled,
-          this.themeSurfaceHex,
-          () => { this.showDetailSheet = false; }
-        )
-      )
-    } else if ((this.appearance.tokenFooterPlacement || 'bottom') === 'hoverOnly' && this.placementMode === 'bottom' &&
-      this.showTokenStats && this.msg.usage && !this.revealedByHover) {
-      Text('Token ···')
-        .fontSize(10)
-        .fontColor($r('app.color.muted'))
-        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+    Row() {
+      if (this.isVisibleForPlacement() && buildTokenFooterChips(this.msg, this.appearance, this.priceRate).length > 0) {
+        Row({ space: 6 }) {
+          ForEach(buildTokenFooterChips(this.msg, this.appearance, this.priceRate), (chip: FooterChipData, idx: number) => {
+            Text(chip.label)
+              .fontSize(10)
+              .fontColor(chip.key === 'cost' || chip.key === 'cached' ? $r('app.color.accent') : $r('app.color.muted'))
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor($r('app.color.panel'))
+          }, (chip: FooterChipData, idx: number): string => chip.key + '_' + idx + '_' + chip.label)
+        }
+        .padding({ top: 2, bottom: 2 })
         .onClick(() => {
           this.showDetailSheet = true;
         })
-        .bindSheet(
-          this.showDetailSheet,
-          this.detailSheetBuilder(),
-          ImmersiveMaterialStyle.detailSheetOptions(
-            this.immersiveLightEnabled,
-            this.themeSurfaceHex,
-            () => { this.showDetailSheet = false; }
-          )
-        )
+      } else if ((this.appearance.tokenFooterPlacement || 'bottom') === 'hoverOnly' && this.placementMode === 'bottom' &&
+        this.showTokenStats && this.msg.usage && !this.revealedByHover) {
+        Text('Token ···')
+          .fontSize(10)
+          .fontColor($r('app.color.muted'))
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .onClick(() => {
+            this.showDetailSheet = true;
+          })
+      }
     }
+    .bindSheet(
+      this.showDetailSheet,
+      this.detailSheetBuilder(),
+      ImmersiveMaterialStyle.detailSheetOptions(
+        this.immersiveLightEnabled,
+        this.themeSurfaceHex,
+        () => { this.showDetailSheet = false; }
+      )
+    )
   }
 }
 

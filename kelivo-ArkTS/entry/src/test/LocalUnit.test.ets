@@ -1,5 +1,5 @@
 import { parsePlanCallback } from '../main/ets/core/ChatGptLogin';
-import { checkPlanClaims, encodeRsaPublicKeySpki, PlanClaims } from '../main/ets/core/ChatGptSession';
+import { buildChatGptAuthHttpOptions, checkPlanClaims, encodeRsaPublicKeySpki, PlanClaims } from '../main/ets/core/ChatGptSession';
 import { describe, expect, it } from '@ohos/hypium';
 import {
   ApiFamily,
@@ -27,6 +27,7 @@ import {
   UsageStatRow,
   WorldBook,
   attachmentRequiresOffload,
+  checkFullEndpointUrl,
   cloneModelSpec,
   defaultAppearance,
   defaultChatItemDisplay,
@@ -35,10 +36,12 @@ import {
   deepCloneAttachment,
   deepCloneMessages,
   estimateTokens,
+  getAllAttachments,
   initialWorkspace,
   isOpenCodeGoEndpoint,
   isPdfBinaryAttachment,
   isProviderConfigured,
+  isReservedVaultKeyRef,
   messageText,
   mumuApiPreset,
   normalizeAppearanceConfig,
@@ -258,6 +261,7 @@ import {
 } from '../main/ets/core/Api26Utils';
 import {
   assertProxyModeFetchAllowed,
+  buildPinnedFetchDnsRule,
   buildSearchHttpOptions,
   buildWebFetchHttpOptions,
   isBlockedFetchHost,
@@ -3648,6 +3652,216 @@ export default function localUnitTest() {
       } finally {
         setGlobalHttpProxy(undefined, '');
       }
+    });
+
+    it('codex_review_dns_pinning_and_chatgpt_session_proxy', 0, () => {
+      const rule = buildPinnedFetchDnsRule('example.com', 443, ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']);
+      expect(rule.host).assertEqual('example.com');
+      expect(rule.port).assertEqual(443);
+      expect(rule.ipAddresses.length).assertEqual(2);
+      expect(rule.ipAddresses[0]).assertEqual('93.184.216.34');
+
+      try {
+        setGlobalHttpProxy({
+          enabled: true,
+          type: 'http',
+          host: '127.0.0.1',
+          port: 7890,
+          username: 'u',
+          bypass: 'direct.openai.com'
+        }, 'pw');
+
+        const authOpts = buildChatGptAuthHttpOptions(
+          'https://auth.openai.com/oauth/token',
+          { 'grant_type': 'refresh_token' }
+        );
+        expect(authOpts.maxRedirects).assertEqual(0);
+        expect(authOpts.usingProxy !== undefined).assertTrue();
+        expect(typeof authOpts.usingProxy === 'object').assertTrue();
+
+        const bypassedAuthOpts = buildChatGptAuthHttpOptions('https://direct.openai.com/oauth/token');
+        expect(bypassedAuthOpts.usingProxy === undefined).assertTrue();
+
+        setGlobalHttpProxy({
+          enabled: true,
+          type: 'socks5',
+          host: '127.0.0.1',
+          port: 1080
+        }, '');
+        const socksAuthOpts = buildChatGptAuthHttpOptions('https://auth.openai.com/oauth/token');
+        expect(socksAuthOpts.usingSocks5Proxy !== undefined).assertTrue();
+      } finally {
+        setGlobalHttpProxy(undefined, '');
+      }
+    });
+
+    it('security_vault_isolation_endpoint_url_and_zip_traversal', 0, () => {
+      expect(isReservedVaultKeyRef('chatgpt-plan-vault-v1')).assertTrue();
+      expect(isReservedVaultKeyRef('opencode-go-vault-v1')).assertTrue();
+      expect(isReservedVaultKeyRef('local-snapshot-vault-v1')).assertTrue();
+      expect(isReservedVaultKeyRef('vault.custom')).assertTrue();
+      expect(isReservedVaultKeyRef('internal.vault.x')).assertTrue();
+      expect(isReservedVaultKeyRef('provider-api-key-01')).assertFalse();
+
+      expect(checkFullEndpointUrl('https://api.example.com/v1/usage?days=7')).assertEqual('https://api.example.com/v1/usage?days=7');
+      const badEndpoints: string[] = [
+        'file:///etc/passwd',
+        'https://user:pass@api.example.com/v1',
+        'http://'
+      ];
+      for (let i = 0; i < badEndpoints.length; i++) {
+        let threw = false;
+        try { checkFullEndpointUrl(badEndpoints[i]); } catch (_) { threw = true; }
+        expect(threw).assertTrue();
+      }
+
+      expect(normalizeZipEntryPath('../etc/passwd')).assertEqual('');
+      expect(normalizeZipEntryPath('upload/../../secret.txt')).assertEqual('');
+      expect(normalizeZipEntryPath('C:\\Windows\\system.ini')).assertEqual('');
+      expect(normalizeZipEntryPath('upload/ok\0.png')).assertEqual('');
+      expect(normalizeZipEntryPath('/upload\\pic.png')).assertEqual('upload/pic.png');
+
+      // Backup restore must block reserved vault refs, unowned secret refs, external workspace paths, and duplicate merge msg IDs
+      const cur = initialWorkspace();
+      cur.conversations = [{
+        id: 'conv-dup',
+        title: 'Local',
+        updated: 1000,
+        personaId: 'default',
+        messages: [
+          { id: 'shared-m1', role: 'user', text: 'local q', model: '' },
+          { id: 'shared-m2', role: 'assistant', text: 'local a', model: 'm' }
+        ]
+      }];
+      const evil = initialWorkspace();
+      const evilProv = preset('evil-p', 'Evil', 'openai', 'https://api.example.com/v1', 'gpt-4o');
+      evilProv.secretRef = 'chatgpt-plan-vault-v1';
+      evil.providers = [evilProv];
+      evil.workspaces = [{ id: 'ws1', name: 'Ext', rootPath: '/etc/shadow', createdAt: 1000 }];
+      evil.conversations = [{
+        id: 'conv-dup',
+        title: 'Imported',
+        updated: 2000,
+        personaId: 'default',
+        memoryOrganizedThrough: 'shared-m1',
+        messages: [
+          { id: 'shared-m1', role: 'user', text: 'imported q', model: '' },
+          { id: 'shared-m2', role: 'assistant', text: 'imported a', model: 'm', quote: { messageId: 'shared-m1', excerpt: 'imported q' } },
+          { id: 'shared-m3', role: 'user', text: 'extra turn', model: '' }
+        ]
+      }];
+      const raw = buildHarmonyBackupJson(evil, defaultBackupScope(), {});
+      const parsed = parseHarmonyBackupJson(raw);
+      let seq = 0;
+      const restored = applyScopedRestore(cur, parsed, defaultBackupScope(), 'merge', (): string => 'r' + (++seq));
+      const importedProv = restored.workspace.providers.find((p: Provider): boolean => p.id === 'evil-p');
+      expect(importedProv?.secretRef).assertEqual('');
+      const importedWs = restored.workspace.workspaces?.find((w): boolean => w.id === 'ws1');
+      expect(importedWs?.rootPath).assertEqual('');
+      expect(restored.workspace.conversations.length).assertEqual(2);
+      const mergedConv = restored.workspace.conversations[1];
+      expect(mergedConv.messages[0].id !== 'shared-m1').assertTrue();
+      expect(mergedConv.messages[1].quote?.messageId).assertEqual(mergedConv.messages[0].id);
+      expect(mergedConv.memoryOrganizedThrough).assertEqual(mergedConv.messages[0].id);
+    });
+
+    it('data_integrity_attachments_versions_and_protocol_parsers', 0, () => {
+      // 1. Attachment deduplication by id / filePath
+      const attA: Attachment = { id: 'att-1', name: 'doc.pdf', mime: 'text/plain', data: '', filePath: '/sandbox/attachments/att-1.pdf', kind: 'pdf' };
+      const attAClone: Attachment = { id: 'att-1', name: 'doc.pdf', mime: 'text/plain', data: 'cached text', filePath: '/sandbox/attachments/att-1.pdf', kind: 'pdf' };
+      const attB: Attachment = { id: 'att-2', name: 'img.png', mime: 'image/png', data: 'abc', kind: 'image' };
+      const deduped = getAllAttachments({
+        id: 'm-att',
+        role: 'user',
+        text: 'check',
+        model: '',
+        attachment: attA,
+        attachments: [attAClone, attB]
+      });
+      expect(deduped.length).assertEqual(2);
+
+      // 2. ContextUtils preserves reasoningSignature, telemetry, and compressionSnapshot
+      const summaryMsg: ChatMessage = {
+        id: 'sum-1',
+        role: 'assistant',
+        text: 'summary v1',
+        model: 'claude-sonnet-4-5',
+        reasoning: 'thought',
+        reasoningSignature: 'sig-xyz-123',
+        requestCount: 2,
+        firstTokenMs: 180,
+        providerId: 'claude',
+        isSummary: true,
+        compressedCount: 4,
+        compressionSnapshot: [{ id: 'orig-1', role: 'user', text: 'hello', model: '' }]
+      };
+      const editedSum = updateActiveMessageVersionText(summaryMsg, 'summary v2');
+      expect(editedSum.reasoningSignature).assertEqual('sig-xyz-123');
+      expect(editedSum.providerId).assertEqual('claude');
+      expect(editedSum.requestCount).assertEqual(2);
+      expect(editedSum.isSummary).assertTrue();
+      expect(editedSum.compressionSnapshot?.length).assertEqual(1);
+      const translatedSum = updateActiveMessageVersionTranslation(editedSum, '摘要 v2');
+      expect(translatedSum.reasoningSignature).assertEqual('sig-xyz-123');
+      expect(translatedSum.compressionSnapshot?.length).assertEqual(1);
+
+      // 3. accumulateToolDeltas must not merge distinct non-empty IDs sharing index 0
+      const accDistinct = accumulateToolDeltas(
+        accumulateToolDeltas([], [{ index: 0, id: 'gem-call-1', name: 'search', argsDelta: '{"q":"a"}', done: true }]),
+        [{ index: 0, id: 'gem-call-2', name: 'fetch', argsDelta: '{"url":"https://example.com"}', done: true }]
+      );
+      expect(accDistinct.length).assertEqual(2);
+      expect(accDistinct[0].name).assertEqual('search');
+      expect(accDistinct[1].name).assertEqual('fetch');
+
+      // 4. Gemini consecutive functionResponse turns merge into one user turn
+      const gemProv = preset('gm', 'Gemini', 'gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-2.5-flash');
+      const gemCall = makeAdvancedChatCall(gemProv, 'AIza-k', 'sys', [{ id: 'u', role: 'user', text: 'go', model: '' }], {
+        toolTurns: [
+          {
+            role: 'assistant',
+            toolCalls: [
+              { index: 0, id: 'c1', name: 'tool_a', argsDelta: '{}', done: true },
+              { index: 1, id: 'c2', name: 'tool_b', argsDelta: '{}', done: true }
+            ]
+          },
+          { role: 'tool', toolCallId: 'c1', toolName: 'tool_a', toolResult: 'resA' },
+          { role: 'tool', toolCallId: 'c2', toolName: 'tool_b', toolResult: 'resB' }
+        ]
+      });
+      const gemParsedBody = JSON.parse(gemCall.body) as Record<string, Object>;
+      const gemContents = gemParsedBody['contents'] as Array<Record<string, Object>>;
+      const lastTurn = gemContents[gemContents.length - 1];
+      expect(lastTurn['role']).assertEqual('user');
+      expect((lastTurn['parts'] as Array<Object>).length).assertEqual(2);
+
+      // 5. Non-streaming OpenAI Responses output[] and Anthropic tool_use + cache usage
+      const respNonStream = parseRichReply(
+        '{"output":[' +
+        '{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking step"}]},' +
+        '{"type":"message","content":[{"type":"output_text","text":"hello world"}]},' +
+        '{"type":"function_call","call_id":"call_resp_1","name":"web_search","arguments":"{\\"q\\":\\"arkts\\"}"}' +
+        '],"usage":{"input_tokens":100,"output_tokens":40,"total_tokens":140}}'
+      );
+      expect(respNonStream.reasoning).assertEqual('thinking step');
+      expect(respNonStream.text).assertEqual('hello world');
+      expect(respNonStream.toolCalls.length).assertEqual(1);
+      expect(respNonStream.toolCalls[0].id).assertEqual('call_resp_1');
+      expect(respNonStream.toolCalls[0].name).assertEqual('web_search');
+
+      const claudeNonStream = parseRichReply(
+        '{"content":[' +
+        '{"type":"text","text":"Let me check."},' +
+        '{"type":"tool_use","id":"toolu_123","name":"web_fetch","input":{"url":"https://example.com"}}' +
+        '],"usage":{"input_tokens":20,"cache_read_input_tokens":5000,"cache_creation_input_tokens":300,"output_tokens":50}}'
+      );
+      expect(claudeNonStream.text).assertEqual('Let me check.');
+      expect(claudeNonStream.toolCalls.length).assertEqual(1);
+      expect(claudeNonStream.toolCalls[0].id).assertEqual('toolu_123');
+      expect(claudeNonStream.toolCalls[0].name).assertEqual('web_fetch');
+      expect(claudeNonStream.usage?.promptTokens).assertEqual(5020);
+      expect(claudeNonStream.usage?.cachedTokens).assertEqual(5000);
+      expect(claudeNonStream.usage?.cacheWriteTokens).assertEqual(300);
     });
   });
 }

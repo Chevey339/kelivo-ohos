@@ -1756,13 +1756,24 @@ export function initialWorkspace(): Workspace {
 
 export function getAllAttachments(message: ChatMessage): Attachment[] {
   const list: Attachment[] = [];
-  if (message.attachment) list.push(message.attachment);
+  const seen = new Set<string>();
+  const keyFor = (att: Attachment): string => {
+    if (att.id && att.id.trim().length > 0) return 'id:' + att.id;
+    if (att.filePath && att.filePath.trim().length > 0) return 'fp:' + att.filePath;
+    if (att.textFilePath && att.textFilePath.trim().length > 0) return 'tfp:' + att.textFilePath;
+    return `inline:${att.name}\u0000${att.mime}\u0000${att.sizeBytes || 0}\u0000${att.data.length}\u0000${att.data.slice(0, 64)}`;
+  };
+  const pushUnique = (att: Attachment): void => {
+    const k = keyFor(att);
+    if (!seen.has(k)) {
+      seen.add(k);
+      list.push(att);
+    }
+  };
+  if (message.attachment) pushUnique(message.attachment);
   if (message.attachments && message.attachments.length > 0) {
     for (let i = 0; i < message.attachments.length; i++) {
-      const item = message.attachments[i];
-      if (!message.attachment || item.name !== message.attachment.name || item.data !== message.attachment.data) {
-        list.push(item);
-      }
+      pushUnique(message.attachments[i]);
     }
   }
   return list;
@@ -1794,6 +1805,14 @@ export function checkEndpoint(value: string): string {
     throw new Error('请输入完整的 API 基础地址，地址中不能包含密钥、查询参数或片段。');
   }
   return base;
+}
+
+export function checkFullEndpointUrl(value: string): string {
+  const clean = value.trim();
+  if (!/^https?:\/\/[^\s\/?#@]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(clean)) {
+    throw new Error('请输入有效的 HTTP/HTTPS 服务地址（不能包含认证信息、片段或空白字符）。');
+  }
+  return clean;
 }
 
 export function estimateTokens(text: string): number {
@@ -2063,4 +2082,20 @@ export function deepCloneMessage(msg: ChatMessage): ChatMessage {
 
 export function deepCloneMessages(list: ChatMessage[]): ChatMessage[] {
   return list.map(deepCloneMessage);
+}
+
+const RESERVED_INTERNAL_VAULT_REFS: string[] = [
+  'chatgpt-plan-vault-v1',
+  'opencode-go-vault-v1',
+  'local-snapshot-vault-v1'
+];
+
+export function isReservedVaultKeyRef(ref: string): boolean {
+  const clean = (ref || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (clean.startsWith('internal.vault.') || clean.startsWith('vault.')) return true;
+  for (let i = 0; i < RESERVED_INTERNAL_VAULT_REFS.length; i++) {
+    if (clean === RESERVED_INTERNAL_VAULT_REFS[i]) return true;
+  }
+  return false;
 }

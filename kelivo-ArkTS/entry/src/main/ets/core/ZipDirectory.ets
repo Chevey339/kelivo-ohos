@@ -11,14 +11,25 @@ export interface ZipEntryMeta {
 }
 
 export function normalizeZipEntryPath(name: string): string {
+  if (!name || name.indexOf('\0') >= 0) return '';
   let clean = name.replace(/\\/g, '/');
+  if (/^[A-Za-z]:/.test(clean)) return '';
   while (clean.startsWith('./')) clean = clean.slice(2);
   while (clean.startsWith('/')) clean = clean.slice(1);
-  return clean;
+  const rawParts = clean.split('/');
+  const outParts: string[] = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const seg = rawParts[i];
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return '';
+    outParts.push(seg);
+  }
+  return outParts.join('/');
 }
 
 export function findZipEntry(entries: ZipEntryMeta[], targetName: string): ZipEntryMeta | undefined {
   const norm = normalizeZipEntryPath(targetName);
+  if (!norm) return undefined;
   for (let i = 0; i < entries.length; i++) {
     if (normalizeZipEntryPath(entries[i].name) === norm) return entries[i];
   }
@@ -60,10 +71,16 @@ export function decodeUtf8Bytes(bytes: Uint8Array, start: number, len: number): 
   return out;
 }
 
+const MAX_ZIP_ENTRIES = 10000;
+
 function readUint64Le(view: DataView, offset: number): number {
   const lo = view.getUint32(offset, true);
   const hi = view.getUint32(offset + 4, true);
-  return hi * 0x100000000 + lo;
+  if (hi > 0x1fffff) {
+    return -1;
+  }
+  const value = hi * 0x100000000 + lo;
+  return Number.isSafeInteger(value) ? value : -1;
 }
 
 function findEocdOffset(bytes: Uint8Array, view: DataView): number {
@@ -135,7 +152,10 @@ export function listZipEntries(bytes: Uint8Array): ZipEntryMeta[] {
   if (!usedZip64 && (diskNum !== 0 || cdDisk !== 0)) {
     throw new Error('暂不支持分卷 ZIP 压缩包');
   }
-  if (cdOffset < 0 || cdOffset > cdEnd || cdOffset + cdSize > cdEnd) {
+  if (count < 0 || count > MAX_ZIP_ENTRIES) {
+    throw new Error('ZIP 条目数量超出安全限制');
+  }
+  if (cdSize < 0 || cdOffset < 0 || cdOffset > cdEnd || cdOffset + cdSize > cdEnd) {
     throw new Error('无效的 ZIP 目录长度');
   }
 
@@ -183,6 +203,10 @@ export function listZipEntries(bytes: Uint8Array): ZipEntryMeta[] {
         }
         exPos = fStart + fLen;
       }
+    }
+
+    if (size < 0 || compressedSize < 0 || localOffset < 0) {
+      throw new Error('无效的 ZIP64 条目长度或偏移量');
     }
 
     const name = decodeUtf8Bytes(bytes, at + 46, nameLen);

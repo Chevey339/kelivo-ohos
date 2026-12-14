@@ -1,4 +1,4 @@
-import { CustomTheme, DialogBaseController, DialogPresenter, LengthMetrics, dialog, promptAction, uiMaterial } from '@kit.ArkUI';
+import { CustomTheme, LengthMetrics, promptAction, uiMaterial } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hdsMaterial } from '@kit.UIDesignKit';
 import { formatApiVersionLabel, hexWithAlpha, normalizeHexColor } from './ImmersiveUtils';
@@ -574,65 +574,38 @@ export class ImmersiveMaterialStyle {
   static presentConfirmDialog(uiCtx: UIContext, cfg: ConfirmDialogActionConfig): void {
     const cancelText = cfg.cancelLabel || '取消';
     const mat = ImmersiveMaterialStyle.alertDialogMaterial(cfg.immersiveEnabled);
-    if (ImmersiveMaterialStyle.isApi2601Available()) {
-      try {
-        const ctrl = new DialogBaseController();
-        const confirmBtn: dialog.DialogButton = {
-          value: cfg.confirmLabel,
-          style: cfg.destructive ? DialogButtonStyle.DEFAULT : DialogButtonStyle.HIGHLIGHT,
-          primary: !cfg.destructive,
-          action: (): void => {
-            ctrl.close();
-            cfg.onConfirm();
-          }
-        };
-        if (cfg.destructive) {
-          confirmBtn.fontColor = '#D93838';
-        }
-        const cancelBtn: dialog.DialogButton = {
+    const showFallback = (): void => {
+      const secondaryBtn: AlertDialogButtonOptions = {
+        value: cfg.confirmLabel,
+        action: cfg.onConfirm
+      };
+      if (cfg.destructive) {
+        secondaryBtn.fontColor = '#D93838';
+      }
+      uiCtx.showAlertDialog({
+        title: cfg.title,
+        message: cfg.message,
+        systemMaterial: mat,
+        primaryButton: {
           value: cancelText,
-          style: DialogButtonStyle.DEFAULT,
           action: (): void => {
-            ctrl.close();
             if (cfg.onCancel) {
               cfg.onCancel();
             }
           }
-        };
-        const opts: dialog.DialogStyleOptions = {
-          controller: ctrl,
-          title: cfg.title,
-          message: { content: cfg.message },
-          systemMaterial: mat,
-          buttons: [cancelBtn, confirmBtn]
-        };
-        const presenter: DialogPresenter = uiCtx.getDialogPresenter();
-        presenter.present(opts).catch(() => {});
-        return;
-      } catch (_) {
-      }
-    }
-    const secondaryBtn: AlertDialogButtonOptions = {
-      value: cfg.confirmLabel,
-      action: cfg.onConfirm
+        },
+        secondaryButton: secondaryBtn
+      });
     };
-    if (cfg.destructive) {
-      secondaryBtn.fontColor = '#D93838';
+    if (ImmersiveMaterialStyle.isApi2601Available()) {
+      import('./DialogPresenterBridge').then((mod): void => {
+        mod.presentApi2601ConfirmDialog(uiCtx, cfg, mat, showFallback);
+      }).catch((): void => {
+        showFallback();
+      });
+      return;
     }
-    uiCtx.showAlertDialog({
-      title: cfg.title,
-      message: cfg.message,
-      systemMaterial: mat,
-      primaryButton: {
-        value: cancelText,
-        action: (): void => {
-          if (cfg.onCancel) {
-            cfg.onCancel();
-          }
-        }
-      },
-      secondaryButton: secondaryBtn
-    });
+    showFallback();
   }
 
   static pageTheme(pageHex: string): CustomTheme {

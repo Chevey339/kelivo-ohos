@@ -1,6 +1,8 @@
 import { connection, http } from '@kit.NetworkKit';
+import { rcp } from '@kit.RemoteCommunicationKit';
+import { util } from '@kit.ArkTS';
 import { ApiKeyEntry, SearchConfig, SearchHit, SearchServiceConfig } from './Models';
-import { applyProxyToHttpOptions, resolveEffectiveProxy } from './ChatClient';
+import { applyProxyToHttpOptions, resolveEffectiveProxy } from './ProxyRuntime';
 import { selectApiKey, markKeyError, markKeySuccess } from './KeyPool';
 import {
   SearchWireRequest,
@@ -36,7 +38,15 @@ interface ParsedFetchUrlParts {
   scheme: string;
   authority: string;
   host: string;
+  bareHost: string;
+  port: number;
   pathAndQuery: string;
+}
+
+export interface ValidatedBinaryFetchResult {
+  bytes: Uint8Array;
+  contentType: string;
+  finalUrl: string;
 }
 
 function parseIpv4Part(part: string): number {
@@ -303,20 +313,24 @@ function parseWebFetchUrlParts(rawUrl: string): ParsedFetchUrlParts {
   if (!host) {
     throw new Error('网页地址缺少有效主机名。');
   }
+  let portNum = scheme === 'https' ? 443 : 80;
   if (hasPort) {
     if (!/^\d+$/.test(portText)) {
       throw new Error('网页地址端口格式无效。');
     }
-    const portNum = parseInt(portText, 10);
+    portNum = parseInt(portText, 10);
     if (!Number.isFinite(portNum) || portNum < 1 || portNum > 65535) {
       throw new Error('网页地址端口超出有效范围 (1-65535)。');
     }
   }
+  const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 
   return {
     scheme,
     authority,
     host,
+    bareHost,
+    port: portNum,
     pathAndQuery
   };
 }
@@ -441,11 +455,24 @@ export function assertProxyModeFetchAllowed(host: string, targetUrl: string): vo
   }
 }
 
-async function assertHostResolvesPublic(host: string, targetUrl: string): Promise<void> {
+export function buildPinnedFetchDnsRule(host: string, port: number, ipAddresses: string[]): rcp.StaticDnsRule {
+  return {
+    host,
+    port,
+    ipAddresses: ipAddresses.slice()
+  };
+}
+
+function isIpLiteralHost(hostRaw: string): boolean {
+  const bare = hostRaw.startsWith('[') && hostRaw.endsWith(']') ? hostRaw.slice(1, -1) : hostRaw;
+  return bare.includes(':') || isNumericIpv4Candidate(bare.replace(/\.+$/, ''));
+}
+
+export async function resolveAndValidatePublicIps(host: string, targetUrl: string): Promise<string[]> {
   assertProxyModeFetchAllowed(host, targetUrl);
   const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  if (bare.includes(':') || isNumericIpv4Candidate(bare.replace(/\.+$/, ''))) {
-    return;
+  if (isIpLiteralHost(bare)) {
+    return [bare];
   }
   let addresses: connection.NetAddress[] = [];
   try {
@@ -457,11 +484,141 @@ async function assertHostResolvesPublic(host: string, targetUrl: string): Promis
   if (!addresses || addresses.length === 0) {
     throw new Error('未解析到目标域名的有效公网地址，已取消抓取: ' + bare);
   }
+  const validated: string[] = [];
   for (let i = 0; i < addresses.length; i++) {
-    const ip = addresses[i]?.address || '';
+    const ip = (addresses[i]?.address || '').trim();
     if (!ip || isBlockedFetchHost(ip)) {
       throw new Error('出于安全限制，目标域名解析到了本机或内网地址: ' + bare);
     }
+    if (!validated.includes(ip)) {
+      validated.push(ip);
+    }
+  }
+  if (validated.length === 0) {
+    throw new Error('未解析到目标域名的有效公网地址，已取消抓取: ' + bare);
+  }
+  return validated;
+}
+
+async function assertHostResolvesPublic(host: string, targetUrl: string): Promise<void> {
+  await resolveAndValidatePublicIps(host, targetUrl);
+}
+
+interface SingleHopRawResponse {
+  statusCode: number;
+  headers: Object;
+  textBody?: string;
+  binaryBody?: Uint8Array;
+}
+
+function extractHeaderValue(headerObj: Object | undefined, targetLowerName: string): string {
+  if (!headerObj || typeof headerObj !== 'object') return '';
+  const record = headerObj as Record<string, Object>;
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === targetLowerName) {
+      const val = record[keys[i]];
+      if (Array.isArray(val)) {
+        const arr = val as Object[];
+        return arr.length > 0 ? String(arr[0] || '').trim() : '';
+      }
+      return String(val || '').trim();
+    }
+  }
+  return '';
+}
+
+async function executeValidatedSingleHop(
+  currentUrl: string,
+  parts: ParsedFetchUrlParts,
+  validatedIps: string[],
+  expectBinary: boolean,
+  maxBytes: number,
+  extraHeaders?: Record<string, string>
+): Promise<SingleHopRawResponse> {
+  if (!isIpLiteralHost(parts.host)) {
+    // Pin the exact pre-validated public IP(s) via RCP StaticDnsRule so the TLS/TCP socket
+    // cannot be diverted to a private/loopback address via DNS rebinding.
+    const hdrs: rcp.RequestHeaders = {
+      'user-agent': 'Mozilla/5.0 (HarmonyOS; kelivo/1.0)',
+      'accept': expectBinary ? '*/*' : 'text/html,application/xhtml+xml,text/plain,application/json,*/*'
+    };
+    if (extraHeaders) {
+      const ek = Object.keys(extraHeaders);
+      for (let i = 0; i < ek.length; i++) {
+        hdrs[ek[i].toLowerCase()] = extraHeaders[ek[i]];
+      }
+    }
+    const session = rcp.createSession({
+      requestConfiguration: {
+        dns: {
+          dnsRules: [buildPinnedFetchDnsRule(parts.bareHost, parts.port, validatedIps)],
+          happyEyeballOnDnsRule: true
+        },
+        transfer: {
+          autoRedirect: false,
+          timeout: { connectMs: 12000, transferMs: expectBinary ? 60000 : 20000 }
+        },
+        proxy: 'no-proxy'
+      }
+    });
+    try {
+      const req = new rcp.Request(currentUrl, 'GET', hdrs);
+      const resp = await session.fetch(req);
+      if (expectBinary) {
+        const buf = resp.body;
+        const bin = buf ? new Uint8Array(buf) : new Uint8Array(0);
+        if (bin.length > maxBytes) {
+          throw new Error('下载内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+        }
+        return { statusCode: resp.statusCode, headers: resp.headers as Object, binaryBody: bin };
+      }
+      const buf = resp.body;
+      if (buf && buf.byteLength > maxBytes) {
+        throw new Error('响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+      }
+      const txt = buf
+        ? util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(new Uint8Array(buf))
+        : (resp.toString() || '');
+      return { statusCode: resp.statusCode, headers: resp.headers as Object, textBody: txt };
+    } finally {
+      session.close();
+    }
+  }
+
+  // Canonical public IP literal (no DNS resolution on client or proxy): http supports both HTTP & SOCKS5 proxies.
+  const req = http.createHttp();
+  try {
+    const opts = buildWebFetchHttpOptions(currentUrl);
+    if (extraHeaders) {
+      const merged: Record<string, string> = {};
+      const baseHdrs = opts.header as Record<string, string>;
+      if (baseHdrs) {
+        const bk = Object.keys(baseHdrs);
+        for (let i = 0; i < bk.length; i++) merged[bk[i]] = baseHdrs[bk[i]];
+      }
+      const ek = Object.keys(extraHeaders);
+      for (let i = 0; i < ek.length; i++) merged[ek[i]] = extraHeaders[ek[i]];
+      opts.header = merged;
+    }
+    if (expectBinary) {
+      opts.expectDataType = http.HttpDataType.ARRAY_BUFFER;
+      opts.maxLimit = maxBytes;
+      opts.readTimeout = 60000;
+    }
+    const response = await req.request(currentUrl, opts);
+    if (expectBinary) {
+      const bin = response.result instanceof ArrayBuffer
+        ? new Uint8Array(response.result)
+        : new Uint8Array(0);
+      if (bin.length > maxBytes) {
+        throw new Error('下载内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+      }
+      return { statusCode: response.responseCode, headers: response.header as Object, binaryBody: bin };
+    }
+    return { statusCode: response.responseCode, headers: response.header as Object, textBody: String(response.result || '') };
+  } finally {
+    req.destroy();
   }
 }
 
@@ -473,7 +630,7 @@ export function buildSearchHttpOptions(spec: SearchWireRequest): http.HttpReques
     usingCache: false,
     readTimeout: 20000,
     connectTimeout: 12000,
-    maxRedirects: 3
+    maxRedirects: 0
   };
   if (spec.method === 'POST' && spec.body) opts.extraData = spec.body;
   applyProxyToHttpOptions(opts, spec.url);
@@ -541,7 +698,8 @@ export class WebSearch {
       if (chosen) service.apiKeys = markKeySuccess(service.apiKeys, chosen.id);
       return parseSearchResponse(spec.parserKind, response.result as string, service.maxResults || 5);
     } finally {
-      if (this.request === req) this.stop();
+      req.destroy();
+      if (this.request === req) this.request = undefined;
     }
   }
 }
@@ -550,20 +708,13 @@ export async function fetchWebPage(url: string, maxChars: number = 8000, offset:
   let currentUrl = validateWebFetchUrl(url);
   for (let hop = 0; hop <= MAX_WEB_FETCH_REDIRECTS; hop++) {
     const parts = parseWebFetchUrlParts(currentUrl);
-    await assertHostResolvesPublic(parts.host, currentUrl);
-    const req = http.createHttp();
-    let response: http.HttpResponse;
-    try {
-      const opts = buildWebFetchHttpOptions(currentUrl);
-      response = await req.request(currentUrl, opts);
-    } finally {
-      req.destroy();
-    }
-    if (isRedirectStatus(response.responseCode)) {
+    const validatedIps = await resolveAndValidatePublicIps(parts.host, currentUrl);
+    const hopResp = await executeValidatedSingleHop(currentUrl, parts, validatedIps, false, 10 * 1024 * 1024);
+    if (isRedirectStatus(hopResp.statusCode)) {
       if (hop >= MAX_WEB_FETCH_REDIRECTS) {
         throw new Error('抓取网页失败: 重定向次数超过上限 (' + MAX_WEB_FETCH_REDIRECTS + ')');
       }
-      const loc = extractLocationHeader(response.header);
+      const loc = extractLocationHeader(hopResp.headers);
       if (!loc) {
         throw new Error('抓取网页失败: 重定向响应缺少 Location 头');
       }
@@ -571,19 +722,11 @@ export async function fetchWebPage(url: string, maxChars: number = 8000, offset:
       currentUrl = validateWebFetchUrl(nextRaw);
       continue;
     }
-    if (response.responseCode < 200 || response.responseCode >= 300) {
-      throw new Error('抓取网页失败: HTTP ' + response.responseCode);
+    if (hopResp.statusCode < 200 || hopResp.statusCode >= 300) {
+      throw new Error('抓取网页失败: HTTP ' + hopResp.statusCode);
     }
-    const raw = response.result as string;
-    const headerRecord = response.header as Record<string, Object>;
-    let contentType = '';
-    if (headerRecord && typeof headerRecord === 'object') {
-      Object.keys(headerRecord).forEach((k: string): void => {
-        if (k.toLowerCase() === 'content-type') {
-          contentType = String(headerRecord[k] || '').toLowerCase();
-        }
-      });
-    }
+    const raw = hopResp.textBody || '';
+    const contentType = extractHeaderValue(hopResp.headers, 'content-type').toLowerCase();
     const readable = (contentType.includes('html') || /^\s*<!doctype|^\s*<html/i.test(raw))
       ? extractHtmlReadableText(raw)
       : raw;
@@ -593,4 +736,62 @@ export async function fetchWebPage(url: string, maxChars: number = 8000, offset:
     return slice + (hasMore ? '\n\n[已截断，总长度 ' + readable.length + ' 字符，可使用 offset=' + (start + slice.length) + ' 继续读取]' : '');
   }
   throw new Error('抓取网页失败: 重定向次数超过上限');
+}
+
+export async function fetchValidatedBinaryResource(
+  url: string,
+  maxBytes: number = 50 * 1024 * 1024,
+  allowedContentTypePrefixes: string[] = ['image/', 'video/', 'audio/', 'application/octet-stream'],
+  extraHeaders?: Record<string, string>
+): Promise<ValidatedBinaryFetchResult> {
+  let currentUrl = validateWebFetchUrl(url);
+  const initialParts = parseWebFetchUrlParts(currentUrl);
+  const initialOrigin = initialParts.scheme + '://' + initialParts.authority;
+  for (let hop = 0; hop <= MAX_WEB_FETCH_REDIRECTS; hop++) {
+    const parts = parseWebFetchUrlParts(currentUrl);
+    const validatedIps = await resolveAndValidatePublicIps(parts.host, currentUrl);
+    const sameOrigin = (parts.scheme + '://' + parts.authority) === initialOrigin;
+    const hopResp = await executeValidatedSingleHop(
+      currentUrl,
+      parts,
+      validatedIps,
+      true,
+      maxBytes,
+      sameOrigin ? extraHeaders : undefined
+    );
+    if (isRedirectStatus(hopResp.statusCode)) {
+      if (hop >= MAX_WEB_FETCH_REDIRECTS) {
+        throw new Error('下载资源失败: 重定向次数超过上限 (' + MAX_WEB_FETCH_REDIRECTS + ')');
+      }
+      const loc = extractLocationHeader(hopResp.headers);
+      if (!loc) {
+        throw new Error('下载资源失败: 重定向响应缺少 Location 头');
+      }
+      const nextRaw = resolveRedirectUrl(currentUrl, loc);
+      currentUrl = validateWebFetchUrl(nextRaw);
+      continue;
+    }
+    if (hopResp.statusCode < 200 || hopResp.statusCode >= 300) {
+      throw new Error('下载资源失败: HTTP ' + hopResp.statusCode);
+    }
+    const contentType = extractHeaderValue(hopResp.headers, 'content-type').toLowerCase().split(';')[0].trim();
+    if (allowedContentTypePrefixes.length > 0 && contentType.length > 0) {
+      let okType = false;
+      for (let i = 0; i < allowedContentTypePrefixes.length; i++) {
+        if (contentType.startsWith(allowedContentTypePrefixes[i])) {
+          okType = true;
+          break;
+        }
+      }
+      if (!okType) {
+        throw new Error('下载资源的内容类型不符合预期: ' + contentType);
+      }
+    }
+    const bytes = hopResp.binaryBody || new Uint8Array(0);
+    if (bytes.length === 0) {
+      throw new Error('下载资源内容为空');
+    }
+    return { bytes, contentType, finalUrl: currentUrl };
+  }
+  throw new Error('下载资源失败: 重定向次数超过上限');
 }

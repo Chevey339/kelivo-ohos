@@ -16,7 +16,10 @@ export async function activateVoiceMessageAudioSession(): Promise<void> {
   try {
     const mgr = audio.getAudioManager().getSessionManager();
     if (isApi2601AudioSceneAvailable()) {
-      mgr.setAudioSessionScene(audio.AudioSessionScene.AUDIO_SESSION_SCENE_VOICE_MESSAGE);
+      try {
+        mgr.setAudioSessionScene(audio.AudioSessionScene.AUDIO_SESSION_SCENE_VOICE_MESSAGE);
+      } catch (_) {
+      }
     }
     await mgr.activateAudioSession({
       concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_PAUSE_OTHERS

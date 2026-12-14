@@ -33,6 +33,7 @@ export class AppWindowController {
   private mainWindow?: window.Window;
   private uiContext?: UIContext;
   private originalBarProps?: window.SystemBarProperties;
+  private attachEpoch: number = 0;
   private lastBarThemeKey: string = '';
   private lastWindowBgHex: string = '';
   private pinnedTopMost: boolean = false;
@@ -85,6 +86,7 @@ export class AppWindowController {
 
   async attach(win: window.Window, initialDark: boolean): Promise<void> {
     this.detach();
+    const epoch = ++this.attachEpoch;
     this.mainWindow = win;
     sharedWindowController = this;
 
@@ -107,6 +109,10 @@ export class AppWindowController {
     try {
       await win.setWindowLayoutFullScreen(true);
     } catch (_) {}
+
+    if (this.attachEpoch !== epoch || this.mainWindow !== win) {
+      return;
+    }
 
     this.refreshAvoidAreas();
     this.refreshWindowStatus();
@@ -155,6 +161,7 @@ export class AppWindowController {
   }
 
   detach(): void {
+    this.attachEpoch++;
     const win = this.mainWindow;
     try {
       accessibility.offAnimationReduceStateChange(this.handleAnimationReduceChange);

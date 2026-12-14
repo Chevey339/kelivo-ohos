@@ -168,6 +168,7 @@ function hydrateWorkspaceDefaults(ws: Workspace): Workspace {
 
 export class KelivoDatabase {
   private store?: relationalStore.RdbStore;
+  private openPromise?: Promise<void>;
   private context: common.UIAbilityContext;
   private queue: Promise<void> = Promise.resolve();
   private savedConvMetaSig: Map<string, string> = new Map<string, string>();
@@ -179,49 +180,68 @@ export class KelivoDatabase {
     this.context = context;
   }
 
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.queue.then(fn);
+    this.queue = task.then(() => {}, () => {});
+    return task;
+  }
+
   async open(): Promise<void> {
     if (this.store) return;
-    const config: relationalStore.StoreConfig = {
-      name: 'kelivo.db',
-      securityLevel: relationalStore.SecurityLevel.S1
-    };
-    const rdb = await relationalStore.getRdbStore(this.context, config);
-    await rdb.executeSql('CREATE TABLE IF NOT EXISTS kv_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
-    await rdb.executeSql('CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT, updated INTEGER, pinned INTEGER, persona_id TEXT, meta_json TEXT)');
-    await rdb.executeSql('CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT, seq INTEGER, role TEXT, text TEXT, model TEXT, payload_json TEXT, created_at INTEGER)');
-    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, seq)');
-    await rdb.executeSql('CREATE TABLE IF NOT EXISTS request_logs (id TEXT PRIMARY KEY, ts INTEGER, provider TEXT, model TEXT, url TEXT, status INTEGER, duration_ms INTEGER, req_preview TEXT, resp_preview TEXT, error TEXT)');
-    await rdb.executeSql('CREATE TABLE IF NOT EXISTS context_logs (id TEXT PRIMARY KEY, ts INTEGER, conversation_id TEXT, model TEXT, payload_json TEXT, token_estimate INTEGER)');
-    await rdb.executeSql('CREATE TABLE IF NOT EXISTS usage_stats (id TEXT PRIMARY KEY, day TEXT, model TEXT, persona_id TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER, msg_count INTEGER)');
-    await rdb.executeSql(
-      'CREATE TABLE IF NOT EXISTS usage_events (' +
-      'id TEXT PRIMARY KEY, ts INTEGER, day TEXT, conversation_id TEXT, message_id TEXT, assistant_id TEXT, ' +
-      'provider_id TEXT, provider_name TEXT, model_id TEXT, purpose TEXT, request_count INTEGER, ' +
-      'prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER, cache_write_tokens INTEGER, ' +
-      'reasoning_tokens INTEGER, total_tokens INTEGER, duration_ms INTEGER, first_token_ms INTEGER, ' +
-      'cost_usd REAL, saved_usd REAL, is_estimated_cost INTEGER)'
-    );
-    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_usage_events_ts ON usage_events (ts DESC)');
-    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_usage_events_day ON usage_events (day)');
-    await rdb.executeSql(
-      'CREATE TABLE IF NOT EXISTS message_search_idx (' +
-      'msg_id TEXT PRIMARY KEY, conv_id TEXT, seq INTEGER, role TEXT, conv_title TEXT, content TEXT, updated INTEGER)'
-    );
-    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_search_conv ON message_search_idx (conv_id)');
-    await rdb.executeSql(
-      'CREATE TABLE IF NOT EXISTS media_batches (' +
-      'id TEXT PRIMARY KEY, topic_id TEXT, mode TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, payload_json TEXT)'
-    );
-    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_media_batches_topic ON media_batches (topic_id, created_at DESC)');
-    try {
-      await rdb.executeSql(
-        'CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts4(msg_id, conv_id, seq, role, conv_title, content)'
-      );
-      this.searchFtsReady = true;
-    } catch (_) {
-      this.searchFtsReady = false;
+    if (this.openPromise) {
+      await this.openPromise;
+      return;
     }
-    this.store = rdb;
+    const init = (async (): Promise<void> => {
+      const config: relationalStore.StoreConfig = {
+        name: 'kelivo.db',
+        securityLevel: relationalStore.SecurityLevel.S1
+      };
+      const rdb = await relationalStore.getRdbStore(this.context, config);
+      await rdb.executeSql('CREATE TABLE IF NOT EXISTS kv_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+      await rdb.executeSql('CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT, updated INTEGER, pinned INTEGER, persona_id TEXT, meta_json TEXT)');
+      await rdb.executeSql('CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT, seq INTEGER, role TEXT, text TEXT, model TEXT, payload_json TEXT, created_at INTEGER)');
+      await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, seq)');
+      await rdb.executeSql('CREATE TABLE IF NOT EXISTS request_logs (id TEXT PRIMARY KEY, ts INTEGER, provider TEXT, model TEXT, url TEXT, status INTEGER, duration_ms INTEGER, req_preview TEXT, resp_preview TEXT, error TEXT)');
+      await rdb.executeSql('CREATE TABLE IF NOT EXISTS context_logs (id TEXT PRIMARY KEY, ts INTEGER, conversation_id TEXT, model TEXT, payload_json TEXT, token_estimate INTEGER)');
+      await rdb.executeSql('CREATE TABLE IF NOT EXISTS usage_stats (id TEXT PRIMARY KEY, day TEXT, model TEXT, persona_id TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER, msg_count INTEGER)');
+      await rdb.executeSql(
+        'CREATE TABLE IF NOT EXISTS usage_events (' +
+        'id TEXT PRIMARY KEY, ts INTEGER, day TEXT, conversation_id TEXT, message_id TEXT, assistant_id TEXT, ' +
+        'provider_id TEXT, provider_name TEXT, model_id TEXT, purpose TEXT, request_count INTEGER, ' +
+        'prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER, cache_write_tokens INTEGER, ' +
+        'reasoning_tokens INTEGER, total_tokens INTEGER, duration_ms INTEGER, first_token_ms INTEGER, ' +
+        'cost_usd REAL, saved_usd REAL, is_estimated_cost INTEGER)'
+      );
+      await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_usage_events_ts ON usage_events (ts DESC)');
+      await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_usage_events_day ON usage_events (day)');
+      await rdb.executeSql(
+        'CREATE TABLE IF NOT EXISTS message_search_idx (' +
+        'msg_id TEXT PRIMARY KEY, conv_id TEXT, seq INTEGER, role TEXT, conv_title TEXT, content TEXT, updated INTEGER)'
+      );
+      await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_search_conv ON message_search_idx (conv_id)');
+      await rdb.executeSql(
+        'CREATE TABLE IF NOT EXISTS media_batches (' +
+        'id TEXT PRIMARY KEY, topic_id TEXT, mode TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, payload_json TEXT)'
+      );
+      await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_media_batches_topic ON media_batches (topic_id, created_at DESC)');
+      try {
+        await rdb.executeSql(
+          'CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts4(msg_id, conv_id, seq, role, conv_title, content)'
+        );
+        this.searchFtsReady = true;
+      } catch (_) {
+        this.searchFtsReady = false;
+      }
+      this.store = rdb;
+    })();
+    this.openPromise = init;
+    try {
+      await init;
+    } catch (e) {
+      this.openPromise = undefined;
+      throw e as Error;
+    }
   }
 
   private async getMeta(key: string): Promise<string> {
@@ -245,8 +265,13 @@ export class KelivoDatabase {
     if (!att.data) return att;
     if (isPdfBinaryAttachment(att)) {
       if (att.textFilePath) {
-        att.data = '';
-        return att;
+        let textExists = false;
+        try { textExists = await fs.access(att.textFilePath); } catch (_) {}
+        if (textExists) {
+          att.data = '';
+          return att;
+        }
+        att.textFilePath = undefined;
       }
       if (att.data.length < 32 * 1024) {
         return att;
@@ -280,8 +305,13 @@ export class KelivoDatabase {
       }
     }
     if (att.filePath) {
-      att.data = '';
-      return att;
+      let fileExists = false;
+      try { fileExists = await fs.access(att.filePath); } catch (_) {}
+      if (fileExists) {
+        att.data = '';
+        return att;
+      }
+      att.filePath = undefined;
     }
     const isBinary = att.mime.startsWith('image/') || att.mime.startsWith('audio/');
     if (!isBinary && att.data.length < 32 * 1024) return att;
@@ -505,8 +535,14 @@ export class KelivoDatabase {
         const pinned = convRs.getLong(3) === 1;
         const personaId = convRs.getString(4);
         const metaStr = convRs.getString(5);
-        const emptyMeta: ConversationMetaPayload = {};
-        const meta: ConversationMetaPayload = metaStr ? (JSON.parse(metaStr) as ConversationMetaPayload) : emptyMeta;
+        let meta: ConversationMetaPayload = {};
+        if (metaStr) {
+          try {
+            meta = JSON.parse(metaStr) as ConversationMetaPayload;
+          } catch (_) {
+            meta = {};
+          }
+        }
         const conv: Conversation = {
           id,
           title,
@@ -542,7 +578,9 @@ export class KelivoDatabase {
         const payload = msgRs.getString(1);
         const target = convMap.get(convId);
         if (target && payload) {
-          target.messages.push(JSON.parse(payload) as ChatMessage);
+          try {
+            target.messages.push(JSON.parse(payload) as ChatMessage);
+          } catch (_) {}
         }
       }
     } finally {
@@ -608,6 +646,8 @@ export class KelivoDatabase {
       browserBookmarks: ws.browserBookmarks,
       appearance: ws.appearance,
       systemSettings: ws.systemSettings,
+      translationPrefs: ws.translationPrefs,
+      mediaTopics: ws.mediaTopics,
       toolOverrides: ws.toolOverrides,
       snapshots: ws.snapshots,
       userName: ws.userName,
@@ -808,30 +848,32 @@ export class KelivoDatabase {
   }
 
   async recordUsage(day: string, model: string, personaId: string, promptTokens: number, completionTokens: number, cachedTokens: number): Promise<void> {
-    await this.open();
-    const key = day + '::' + model + '::' + personaId;
-    const rs = await this.store!.querySql(
-      'SELECT prompt_tokens, completion_tokens, cached_tokens, msg_count FROM usage_stats WHERE id = ?',
-      [key]
-    );
-    let p = promptTokens;
-    let c = completionTokens;
-    let ca = cachedTokens;
-    let cnt = 1;
-    try {
-      if (rs.goToNextRow()) {
-        p += rs.getLong(0);
-        c += rs.getLong(1);
-        ca += rs.getLong(2);
-        cnt += rs.getLong(3);
+    return this.enqueue(async (): Promise<void> => {
+      await this.open();
+      const key = day + '::' + model + '::' + personaId;
+      const rs = await this.store!.querySql(
+        'SELECT prompt_tokens, completion_tokens, cached_tokens, msg_count FROM usage_stats WHERE id = ?',
+        [key]
+      );
+      let p = promptTokens;
+      let c = completionTokens;
+      let ca = cachedTokens;
+      let cnt = 1;
+      try {
+        if (rs.goToNextRow()) {
+          p += rs.getLong(0);
+          c += rs.getLong(1);
+          ca += rs.getLong(2);
+          cnt += rs.getLong(3);
+        }
+      } finally {
+        rs.close();
       }
-    } finally {
-      rs.close();
-    }
-    await this.store!.executeSql(
-      'INSERT OR REPLACE INTO usage_stats (id, day, model, persona_id, prompt_tokens, completion_tokens, cached_tokens, msg_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [key, day, model, personaId, p, c, ca, cnt]
-    );
+      await this.store!.executeSql(
+        'INSERT OR REPLACE INTO usage_stats (id, day, model, persona_id, prompt_tokens, completion_tokens, cached_tokens, msg_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [key, day, model, personaId, p, c, ca, cnt]
+      );
+    });
   }
 
   async listUsageStats(): Promise<UsageStatRow[]> {
@@ -924,115 +966,125 @@ export class KelivoDatabase {
     providers: Provider[],
     legacyRows: UsageStatRow[]
   ): Promise<void> {
-    await this.open();
-    const flag = await this.getMeta('usage_ledger_backfilled_v138');
-    if (flag === '1') return;
-    const countRs = await this.store!.querySql('SELECT COUNT(*) FROM usage_events');
-    let existingCount = 0;
-    try {
-      if (countRs.goToNextRow()) existingCount = countRs.getLong(0);
-    } finally {
-      countRs.close();
-    }
-    if (existingCount > 0) {
-      await this.putMeta('usage_ledger_backfilled_v138', '1');
-      return;
-    }
-
-    const provNames = new Map<string, string>();
-    const provRates = new Map<string, number>();
-    for (let i = 0; i < providers.length; i++) {
-      provNames.set(providers[i].id, providers[i].name);
-      if (typeof providers[i].priceRate === 'number' && providers[i].priceRate! > 0) {
-        provRates.set(providers[i].id, providers[i].priceRate!);
+    return this.enqueue(async (): Promise<void> => {
+      await this.open();
+      const flag = await this.getMeta('usage_ledger_backfilled_v138');
+      if (flag === '1') return;
+      const countRs = await this.store!.querySql('SELECT COUNT(*) FROM usage_events');
+      let existingCount = 0;
+      try {
+        if (countRs.goToNextRow()) existingCount = countRs.getLong(0);
+      } finally {
+        countRs.close();
       }
-    }
-
-    const padTwo = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
-    const dayFromTs = (ts: number): string => {
-      const d = new Date(ts);
-      return `${d.getFullYear()}-${padTwo(d.getMonth() + 1)}-${padTwo(d.getDate())}`;
-    };
-
-    let insertedMessages = 0;
-    for (let ci = 0; ci < conversations.length; ci++) {
-      const conv = conversations[ci];
-      for (let mi = 0; mi < conv.messages.length; mi++) {
-        const msg = conv.messages[mi];
-        if (msg.role !== 'assistant' || !msg.usage) continue;
-        const ts = msg.createdAt && msg.createdAt > 0 ? msg.createdAt : (conv.updated || Date.now());
-        const pId = msg.providerId || conv.overrideProviderId || '';
-        const pName = provNames.get(pId) || (pId || '历史对话');
-        const cost = estimateUsageCost(msg.model, msg.usage, provRates.get(pId));
-        await this.recordUsageEvent({
-          id: `bf_${msg.id}`,
-          ts,
-          day: dayFromTs(ts),
-          conversationId: conv.id,
-          messageId: msg.id,
-          assistantId: conv.personaId || 'default',
-          providerId: pId,
-          providerName: pName,
-          modelId: msg.model || '',
-          purpose: 'chat',
-          requestCount: msg.requestCount || 1,
-          promptTokens: msg.usage.promptTokens || 0,
-          completionTokens: msg.usage.completionTokens || 0,
-          cachedTokens: msg.usage.cachedTokens || 0,
-          cacheWriteTokens: msg.usage.cacheWriteTokens || 0,
-          reasoningTokens: msg.usage.reasoningTokens || 0,
-          totalTokens: msg.usage.totalTokens || ((msg.usage.promptTokens || 0) + (msg.usage.completionTokens || 0)),
-          durationMs: msg.usage.durationMs || 0,
-          firstTokenMs: msg.firstTokenMs || 0,
-          costUsd: cost.costUsd,
-          savedUsd: cost.savedUsd,
-          isEstimatedCost: cost.isEstimatedCost
-        });
-        insertedMessages++;
+      if (existingCount > 0) {
+        await this.putMeta('usage_ledger_backfilled_v138', '1');
+        return;
       }
-    }
 
-    if (insertedMessages === 0 && legacyRows.length > 0) {
-      for (let i = 0; i < legacyRows.length; i++) {
-        const row = legacyRows[i];
-        const parsedDay = new Date(row.day + 'T12:00:00');
-        const ts = isNaN(parsedDay.getTime()) ? Date.now() : parsedDay.getTime();
-        const u: TokenUsage = {
-          promptTokens: row.promptTokens,
-          completionTokens: row.completionTokens,
-          cachedTokens: row.cachedTokens,
-          totalTokens: row.promptTokens + row.completionTokens,
-          durationMs: 0
-        };
-        const cost = estimateUsageCost(row.model, u);
-        await this.recordUsageEvent({
-          id: `bf_stat_${row.id}`,
-          ts,
-          day: row.day,
-          conversationId: '',
-          messageId: '',
-          assistantId: row.personaId || 'default',
-          providerId: '',
-          providerName: '历史统计',
-          modelId: row.model || '',
-          purpose: 'chat',
-          requestCount: Math.max(1, row.msgCount || 1),
-          promptTokens: row.promptTokens,
-          completionTokens: row.completionTokens,
-          cachedTokens: row.cachedTokens,
-          cacheWriteTokens: 0,
-          reasoningTokens: 0,
-          totalTokens: row.promptTokens + row.completionTokens,
-          durationMs: 0,
-          firstTokenMs: 0,
-          costUsd: cost.costUsd,
-          savedUsd: cost.savedUsd,
-          isEstimatedCost: cost.isEstimatedCost
-        });
+      const provNames = new Map<string, string>();
+      const provRates = new Map<string, number>();
+      for (let i = 0; i < providers.length; i++) {
+        provNames.set(providers[i].id, providers[i].name);
+        if (typeof providers[i].priceRate === 'number' && providers[i].priceRate! > 0) {
+          provRates.set(providers[i].id, providers[i].priceRate!);
+        }
       }
-    }
 
-    await this.putMeta('usage_ledger_backfilled_v138', '1');
+      const padTwo = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+      const dayFromTs = (ts: number): string => {
+        const d = new Date(ts);
+        return `${d.getFullYear()}-${padTwo(d.getMonth() + 1)}-${padTwo(d.getDate())}`;
+      };
+
+      const rdb = this.store!;
+      rdb.beginTransaction();
+      try {
+        let insertedMessages = 0;
+        for (let ci = 0; ci < conversations.length; ci++) {
+          const conv = conversations[ci];
+          for (let mi = 0; mi < conv.messages.length; mi++) {
+            const msg = conv.messages[mi];
+            if (msg.role !== 'assistant' || !msg.usage) continue;
+            const ts = msg.createdAt && msg.createdAt > 0 ? msg.createdAt : (conv.updated || Date.now());
+            const pId = msg.providerId || conv.overrideProviderId || '';
+            const pName = provNames.get(pId) || (pId || '历史对话');
+            const cost = estimateUsageCost(msg.model, msg.usage, provRates.get(pId));
+            await this.recordUsageEvent({
+              id: `bf_${msg.id}`,
+              ts,
+              day: dayFromTs(ts),
+              conversationId: conv.id,
+              messageId: msg.id,
+              assistantId: conv.personaId || 'default',
+              providerId: pId,
+              providerName: pName,
+              modelId: msg.model || '',
+              purpose: 'chat',
+              requestCount: msg.requestCount || 1,
+              promptTokens: msg.usage.promptTokens || 0,
+              completionTokens: msg.usage.completionTokens || 0,
+              cachedTokens: msg.usage.cachedTokens || 0,
+              cacheWriteTokens: msg.usage.cacheWriteTokens || 0,
+              reasoningTokens: msg.usage.reasoningTokens || 0,
+              totalTokens: msg.usage.totalTokens || ((msg.usage.promptTokens || 0) + (msg.usage.completionTokens || 0)),
+              durationMs: msg.usage.durationMs || 0,
+              firstTokenMs: msg.firstTokenMs || 0,
+              costUsd: cost.costUsd,
+              savedUsd: cost.savedUsd,
+              isEstimatedCost: cost.isEstimatedCost
+            });
+            insertedMessages++;
+          }
+        }
+
+        if (insertedMessages === 0 && legacyRows.length > 0) {
+          for (let i = 0; i < legacyRows.length; i++) {
+            const row = legacyRows[i];
+            const parsedDay = new Date(row.day + 'T12:00:00');
+            const ts = isNaN(parsedDay.getTime()) ? Date.now() : parsedDay.getTime();
+            const u: TokenUsage = {
+              promptTokens: row.promptTokens,
+              completionTokens: row.completionTokens,
+              cachedTokens: row.cachedTokens,
+              totalTokens: row.promptTokens + row.completionTokens,
+              durationMs: 0
+            };
+            const cost = estimateUsageCost(row.model, u);
+            await this.recordUsageEvent({
+              id: `bf_stat_${row.id}`,
+              ts,
+              day: row.day,
+              conversationId: '',
+              messageId: '',
+              assistantId: row.personaId || 'default',
+              providerId: '',
+              providerName: '历史统计',
+              modelId: row.model || '',
+              purpose: 'chat',
+              requestCount: Math.max(1, row.msgCount || 1),
+              promptTokens: row.promptTokens,
+              completionTokens: row.completionTokens,
+              cachedTokens: row.cachedTokens,
+              cacheWriteTokens: 0,
+              reasoningTokens: 0,
+              totalTokens: row.promptTokens + row.completionTokens,
+              durationMs: 0,
+              firstTokenMs: 0,
+              costUsd: cost.costUsd,
+              savedUsd: cost.savedUsd,
+              isEstimatedCost: cost.isEstimatedCost
+            });
+          }
+        }
+
+        await this.putMeta('usage_ledger_backfilled_v138', '1');
+        rdb.commit();
+      } catch (e) {
+        try { rdb.rollBack(); } catch (_) {}
+        throw e as Error;
+      }
+    });
   }
 
   private async upsertSearchRow(
@@ -1067,40 +1119,54 @@ export class KelivoDatabase {
   }
 
   private async ensureSearchIndexPopulated(): Promise<void> {
-    await this.open();
-    const flag = await this.getMeta('msg_search_indexed_v138');
-    if (flag === '1') return;
-    const rs = await this.store!.querySql(
-      'SELECT m.id, m.conversation_id, m.seq, m.role, c.title, m.text, m.created_at ' +
-      'FROM messages m LEFT JOIN conversations c ON m.conversation_id = c.id'
-    );
-    try {
-      while (rs.goToNextRow()) {
-        const msgId = rs.getString(0);
-        const convId = rs.getString(1);
-        const seq = rs.getLong(2);
-        const role = rs.getString(3);
-        const title = rs.getString(4) || '';
-        const text = (rs.getString(5) || '').trim();
-        const ts = rs.getLong(6);
-        if (!text) continue;
-        await this.store!.executeSql(
-          'INSERT OR REPLACE INTO message_search_idx (msg_id, conv_id, seq, role, conv_title, content, updated) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          [msgId, convId, seq, role, title, text, ts]
-        );
+    return this.enqueue(async (): Promise<void> => {
+      await this.open();
+      const flag = await this.getMeta('msg_search_indexed_v138');
+      if (flag === '1') return;
+      const rdb = this.store!;
+      rdb.beginTransaction();
+      try {
+        await rdb.executeSql('DELETE FROM message_search_idx');
         if (this.searchFtsReady) {
-          try {
-            await this.store!.executeSql(
-              'INSERT INTO message_search_fts (msg_id, conv_id, seq, role, conv_title, content) VALUES (?, ?, ?, ?, ?, ?)',
-              [msgId, convId, String(seq), role, title, text]
-            );
-          } catch (_) {}
+          try { await rdb.executeSql('DELETE FROM message_search_fts'); } catch (_) {}
         }
+        const rs = await rdb.querySql(
+          'SELECT m.id, m.conversation_id, m.seq, m.role, c.title, m.text, m.created_at ' +
+          'FROM messages m LEFT JOIN conversations c ON m.conversation_id = c.id'
+        );
+        try {
+          while (rs.goToNextRow()) {
+            const msgId = rs.getString(0);
+            const convId = rs.getString(1);
+            const seq = rs.getLong(2);
+            const role = rs.getString(3);
+            const title = rs.getString(4) || '';
+            const text = (rs.getString(5) || '').trim();
+            const ts = rs.getLong(6);
+            if (!text) continue;
+            await rdb.executeSql(
+              'INSERT OR REPLACE INTO message_search_idx (msg_id, conv_id, seq, role, conv_title, content, updated) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              [msgId, convId, seq, role, title, text, ts]
+            );
+            if (this.searchFtsReady) {
+              try {
+                await rdb.executeSql(
+                  'INSERT INTO message_search_fts (msg_id, conv_id, seq, role, conv_title, content) VALUES (?, ?, ?, ?, ?, ?)',
+                  [msgId, convId, String(seq), role, title, text]
+                );
+              } catch (_) {}
+            }
+          }
+        } finally {
+          rs.close();
+        }
+        await this.putMeta('msg_search_indexed_v138', '1');
+        rdb.commit();
+      } catch (e) {
+        try { rdb.rollBack(); } catch (_) {}
+        throw e as Error;
       }
-    } finally {
-      rs.close();
-    }
-    await this.putMeta('msg_search_indexed_v138', '1');
+    });
   }
 
   private sliceSnippet(text: string, queryLower: string): [string, string, string] {

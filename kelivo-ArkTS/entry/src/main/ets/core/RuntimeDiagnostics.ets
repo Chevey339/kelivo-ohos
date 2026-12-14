@@ -46,15 +46,11 @@ export interface ExtendedCapabilityStatus {
   note: string;
 }
 
-class KelivoExternalLogManager extends hiAppEvent.ExternalLogManager {
-  onCapacityReached(container: hiAppEvent.ExternalLogContainer): void {
-    try {
-      const logCount = container.getLogNumber();
-      RuntimeDiagnostics.recordExternalLogNotice(logCount);
-      hilog.warn(DIAG_DOMAIN, DIAG_TAG, 'HiAppEvent external log capacity reached: %{public}d files', logCount);
-    } catch (_) {
-    }
-  }
+function sanitizeDiagnosticUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  const noQuery = trimmed.split('#')[0].split('?')[0];
+  return noQuery.replace(/^(https?:\/\/)[^\/@]+@/i, '$1***@');
 }
 
 function safeCanIUse(sysCap: string): boolean {
@@ -121,7 +117,18 @@ export class RuntimeDiagnostics {
         return false;
       }
       RuntimeDiagnostics.logManagerAttempted = true;
-      hiAppEvent.registerExternalLogManager(new KelivoExternalLogManager());
+      import('./ExternalLogBridge').then((mod): void => {
+        try {
+          mod.registerKelivoExternalLogManager((count: number): void => {
+            RuntimeDiagnostics.recordExternalLogNotice(count);
+          });
+        } catch (err) {
+          const msg = (err as Error)?.message || String(err);
+          hilog.warn(DIAG_DOMAIN, DIAG_TAG, 'registerExternalLogManager skipped: %{private}s', msg);
+        }
+      }).catch((err: Error): void => {
+        hilog.warn(DIAG_DOMAIN, DIAG_TAG, 'ExternalLogBridge load skipped: %{private}s', err?.message || String(err));
+      });
       return hiAppEvent.isExternalLogManagerRegistered();
     } catch (err) {
       const msg = (err as Error)?.message || String(err);
@@ -132,11 +139,12 @@ export class RuntimeDiagnostics {
 
   static recordWebBlankScreen(source: string, info: MonitoredBlankScreenEventInfo): WebBlankScreenEvent {
     const reasonCode = Number(info.reason);
+    const safeUrl = sanitizeDiagnosticUrl(info.url || '');
     const ev: WebBlankScreenEvent = {
       id: RuntimeDiagnostics.nextBlankId++,
       timestamp: Date.now(),
       source,
-      url: info.url || '',
+      url: safeUrl,
       reasonCode,
       summary: classifyBlankScreenReason(reasonCode),
       extraMsg: info.extraMsg || ''
@@ -149,8 +157,8 @@ export class RuntimeDiagnostics {
     RuntimeDiagnostics.blankEvents = nextList;
     AppStorage.setOrCreate('webBlankScreenCount', nextList.length);
     AppStorage.setOrCreate('webBlankScreenLastSummary', '[' + source + '] ' + describeBlankScreenReason(reasonCode));
-    hilog.warn(DIAG_DOMAIN, DIAG_TAG, 'Web blank screen [%{public}s] code=%{public}d url=%{public}s msg=%{public}s',
-      source, reasonCode, ev.url, ev.extraMsg);
+    hilog.warn(DIAG_DOMAIN, DIAG_TAG, 'Web blank screen [%{public}s] code=%{public}d url=%{private}s msg=%{private}s',
+      source, reasonCode, safeUrl, ev.extraMsg);
     return ev;
   }
 

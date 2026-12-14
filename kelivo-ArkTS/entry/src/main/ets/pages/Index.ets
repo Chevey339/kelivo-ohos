@@ -415,12 +415,6 @@ struct Index {
         this.syncActiveRouteFromStack();
       }
     });
-    if (ImmersiveMaterialStyle.isApi2601Available()) {
-      try {
-        this.navPathStack.preloadPath(new NavPathInfo('settings', 'settings')).catch(() => {});
-        this.navPathStack.preloadPath(new NavPathInfo('appearance', 'appearance')).catch(() => {});
-      } catch (_) {}
-    }
     this.loadWorkspace();
   }
 
@@ -3436,11 +3430,13 @@ struct Index {
           }
         },
         (err: string) => {
+          this.speechInput.stopSystemDictation().catch(() => {});
           this.recording = false;
           this.toast(err);
         }
       );
     } catch (e) {
+      this.speechInput.stopSystemDictation().catch(() => {});
       this.recording = false;
       this.toast((e as Error).message || '无法启动语音识别');
     }
@@ -5316,6 +5312,12 @@ struct Index {
                 } catch (_) {}
               }, 140);
             }
+          },
+          onLoadMediaBatches: async (): Promise<MediaBatchRecord[]> => {
+            if (this.store) {
+              return this.store.listMediaBatches(undefined, 500).catch((): MediaBatchRecord[] => this.mediaBatches);
+            }
+            return this.mediaBatches;
           },
           onRemoveMediaAttachment: async (entry: StoredMediaEntry) => {
             const matchFile = (att?: Attachment): boolean =>

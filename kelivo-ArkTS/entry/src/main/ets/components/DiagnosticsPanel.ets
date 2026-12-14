@@ -17,6 +17,7 @@ import {
   StorageBreakdown
 } from '../core/AttachmentStore';
 import { ContextLogEntry, Conversation, RequestLogEntry, ToolSchemaOverride } from '../core/Models';
+import { MediaBatchRecord } from '../core/MediaCreationModels';
 
 export interface ToolSchemaCandidate {
   name: string;
@@ -42,6 +43,7 @@ export struct DiagnosticsPanel {
   onSaveToolOverrides: (overrides: ToolSchemaOverride[]) => Promise<void> = async () => {};
   onLocateMessage: (convId: string, msgId: string) => void = () => {};
   onRemoveMediaAttachment: (entry: StoredMediaEntry) => Promise<void> = async () => {};
+  onLoadMediaBatches: () => Promise<MediaBatchRecord[]> = async () => [];
   onClose: () => void = () => {};
 
   @StorageProp('immersiveLightEnabled') immersiveLightEnabled: boolean = true;
@@ -88,7 +90,8 @@ export struct DiagnosticsPanel {
       return;
     }
     this.storageInfo = await computeStorageBreakdown(this.filesDir, this.dbDir || this.filesDir);
-    this.mediaEntries = await scanStoredMediaItems(this.filesDir, this.conversations).catch(() => []);
+    const batches = await this.onLoadMediaBatches().catch((): MediaBatchRecord[] => []);
+    this.mediaEntries = await scanStoredMediaItems(this.filesDir, this.conversations, batches).catch(() => []);
   }
 
   private orphanCount(): number {

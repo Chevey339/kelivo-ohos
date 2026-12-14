@@ -5,7 +5,8 @@ import { cert } from '@kit.DeviceCertificateKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { http } from '@kit.NetworkKit';
 import { bytesToHex, decryptBackupText, encryptBackupText, randomBytes } from './BackupCrypto';
-import { newId, readKey, storeKey } from './Storage';
+import { applyProxyToHttpOptions } from './ProxyRuntime';
+import { newId, readVaultMasterKey, storeVaultMasterKey } from './Storage';
 
 import { CHATGPT_PLAN_API as PLAN_API } from './Models';
 export const PLAN_ISSUER = 'https://auth.openai.com';
@@ -57,10 +58,10 @@ export async function planHostId(): Promise<string> {
   return id;
 }
 async function openVault(): Promise<string> {
-  const existing = await readKey(KEY_ALIAS);
+  const existing = await readVaultMasterKey(KEY_ALIAS);
   if (existing) return existing;
   const key = bytesToHex(await randomBytes(32));
-  await storeKey(KEY_ALIAS, key);
+  await storeVaultMasterKey(KEY_ALIAS, key);
   return key;
 }
 async function vaultKey(): Promise<string> {
@@ -82,15 +83,25 @@ export function formEncode(fields: Record<string, string>): string {
   return Object.keys(fields).map((k: string): string =>
     encodeURIComponent(k) + '=' + encodeURIComponent(fields[k])).join('&');
 }
+export function buildChatGptAuthHttpOptions(url: string, form?: Record<string, string>): http.HttpRequestOptions {
+  const opts: http.HttpRequestOptions = {
+    method: form ? http.RequestMethod.POST : http.RequestMethod.GET,
+    header: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+    extraData: form ? formEncode(form) : undefined,
+    expectDataType: http.HttpDataType.STRING,
+    maxRedirects: 0,
+    connectTimeout: 10000,
+    readTimeout: 20000,
+    usingCache: false
+  };
+  applyProxyToHttpOptions(opts, url);
+  return opts;
+}
+
 async function authRequest(url: string, form?: Record<string, string>): Promise<string> {
   const req = http.createHttp();
   try {
-    const response = await req.request(url, {
-      method: form ? http.RequestMethod.POST : http.RequestMethod.GET,
-      header: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
-      extraData: form ? formEncode(form) : undefined, expectDataType: http.HttpDataType.STRING,
-      maxRedirects: 0, connectTimeout: 10000, readTimeout: 20000, usingCache: false
-    });
+    const response = await req.request(url, buildChatGptAuthHttpOptions(url, form));
     if (response.responseCode !== 200) {
       throw new Error('ChatGPT 授权请求失败（HTTP ' + response.responseCode + '），请重新登录或稍后重试');
     }
@@ -239,9 +250,13 @@ export async function disconnectPlan(clientId: string): Promise<void> {
   await renewals.get(clientId)?.catch(() => {});
   const s = await readPlanSession(clientId);
   if (!s) return;
-  await authRequest(PLAN_ISSUER + '/api/accounts/oauth/revoke', {
-    'client_id': clientId, 'token': s.refresh, 'token_type_hint': 'refresh_token'
-  });
+  try {
+    await authRequest(PLAN_ISSUER + '/api/accounts/oauth/revoke', {
+      'client_id': clientId, 'token': s.refresh, 'token_type_hint': 'refresh_token'
+    });
+  } catch (_) {
+    // Allow local sign-out even when offline or after remote token expiry.
+  }
   await storage().delete('account.' + clientId);
   await storage().flush();
 }

@@ -1,4 +1,4 @@
-import { pasteboard } from '@kit.BasicServicesKit';
+import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { HdsColorPicker, HdsColorPickerTabType } from '@kit.UIDesignKit';
 import { serializeCustomThemeFromAccent } from '../core/Api26Utils';
 import { AppLanguageCode, LanguageOption, SUPPORTED_LANGUAGES } from '../core/I18n';
@@ -976,7 +976,7 @@ export struct AppearancePanel {
           .backgroundColor($r('app.color.accent'))
           .onClick(async () => { await this.applyCustomJson(); })
 
-        if (ImmersiveMaterialStyle.isApi26Available() && ImmersiveMaterialStyle.isSupported()) {
+        if (this.canUseHdsColorPicker()) {
           Divider().color($r('app.color.line')).margin({ top: 4, bottom: 4 })
           Row({ space: 10 }) {
             Column({ space: 2 }) {
@@ -1039,6 +1039,21 @@ export struct AppearancePanel {
       .width('100%')
     }
     .width('100%')
+  }
+
+  private canUseHdsColorPicker(): boolean {
+    if (!ImmersiveMaterialStyle.isApi26Available() || !ImmersiveMaterialStyle.isSupported()) {
+      return false;
+    }
+    try {
+      const devType = (deviceInfo.deviceType || '').toLowerCase();
+      if (devType !== 'phone' && devType !== 'tablet') {
+        return false;
+      }
+      return canIUse('SystemCapability.UIDesign.HDSPattern.Standard');
+    } catch (_) {
+      return false;
+    }
   }
 
   @Builder

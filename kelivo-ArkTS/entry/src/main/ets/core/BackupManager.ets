@@ -16,12 +16,14 @@ import {
   normalizeBackupScope
 } from './Models';
 import {
+  bytesToHex,
   decryptBackupText,
   decryptKelivencBytes,
   encryptBackupText,
   encryptKelivencBytes,
   isEncryptedBackup,
-  isKelivencBytes
+  isKelivencBytes,
+  randomBytes
 } from './BackupCrypto';
 import {
   ensureDir,
@@ -41,7 +43,7 @@ import {
   listZipEntries,
   normalizeZipEntryPath
 } from './ZipReader';
-import { readKey, storeKey } from './Storage';
+import { readKey, readVaultMasterKey, storeKey, storeVaultMasterKey } from './Storage';
 import {
   ApplyRestoreOutput,
   ParsedBackupData,
@@ -126,6 +128,7 @@ async function hydrateWorkspaceAttachmentsForBackup(
 ): Promise<HydratedBackupChats> {
   const chats: Conversation[] = [];
   const zipFiles: ZipWriteEntry[] = [];
+  const seenZipNames = new Set<string>();
   let totalFileBytes = 0;
   const MAX_ARCHIVE_FILES_BYTES = 96 * 1024 * 1024;
   const MAX_SINGLE_FILE_BYTES = 16 * 1024 * 1024;
@@ -140,8 +143,12 @@ async function hydrateWorkspaceAttachmentsForBackup(
           const bytes = await readBinaryFile(outAtt.filePath);
           if (bytes.length <= MAX_SINGLE_FILE_BYTES && totalFileBytes + bytes.length <= MAX_ARCHIVE_FILES_BYTES) {
             const base = (outAtt.filePath.split('/').pop() || (outAtt.id || 'file') + '.bin');
-            zipFiles.push({ name: 'upload/' + base, data: bytes });
-            totalFileBytes += bytes.length;
+            const zipEntryName = 'upload/' + base;
+            if (!seenZipNames.has(zipEntryName)) {
+              seenZipNames.add(zipEntryName);
+              zipFiles.push({ name: zipEntryName, data: bytes });
+              totalFileBytes += bytes.length;
+            }
           }
           if (bytes.length <= 2 * 1024 * 1024) {
             shouldHydrate = true;
@@ -169,6 +176,46 @@ async function hydrateWorkspaceAttachmentsForBackup(
           attList.push(await packAttachment(m.attachments[k]));
         }
       }
+      let genImgs: Attachment[] | undefined = undefined;
+      if (m.generatedImages && m.generatedImages.length > 0) {
+        genImgs = [];
+        for (let k = 0; k < m.generatedImages.length; k++) {
+          genImgs.push(await packAttachment(m.generatedImages[k]));
+        }
+      }
+      let packedVersions: MessageVersion[] | undefined = undefined;
+      if (m.versions && m.versions.length > 0) {
+        packedVersions = [];
+        for (let vi = 0; vi < m.versions.length; vi++) {
+          const v = m.versions[vi];
+          let vImgs: Attachment[] | undefined = undefined;
+          if (v.generatedImages && v.generatedImages.length > 0) {
+            vImgs = [];
+            for (let k = 0; k < v.generatedImages.length; k++) {
+              vImgs.push(await packAttachment(v.generatedImages[k]));
+            }
+          }
+          packedVersions.push({
+            id: v.id,
+            text: v.text,
+            reasoning: v.reasoning,
+            reasoningSignature: v.reasoningSignature,
+            model: v.model,
+            createdAt: v.createdAt,
+            usage: v.usage,
+            finishUsage: v.finishUsage,
+            requestCount: v.requestCount,
+            firstResponseMs: v.firstResponseMs,
+            firstTokenMs: v.firstTokenMs,
+            providerId: v.providerId,
+            reasoningDurationMs: v.reasoningDurationMs,
+            toolCalls: v.toolCalls,
+            generatedImages: vImgs,
+            sources: v.sources,
+            translation: v.translation
+          });
+        }
+      }
       msgs.push({
         id: m.id,
         role: m.role,
@@ -177,15 +224,21 @@ async function hydrateWorkspaceAttachmentsForBackup(
         attachment: att,
         attachments: attList,
         reasoning: m.reasoning,
+        reasoningSignature: m.reasoningSignature,
         sources: m.sources,
         createdAt: m.createdAt,
         usage: m.usage,
+        finishUsage: m.finishUsage,
+        requestCount: m.requestCount,
+        firstResponseMs: m.firstResponseMs,
+        firstTokenMs: m.firstTokenMs,
+        providerId: m.providerId,
         reasoningDurationMs: m.reasoningDurationMs,
         toolCalls: m.toolCalls,
-        generatedImages: m.generatedImages,
+        generatedImages: genImgs,
         quote: m.quote,
         translation: m.translation,
-        versions: m.versions,
+        versions: packedVersions,
         activeVersion: m.activeVersion,
         isSummary: m.isSummary,
         compressedCount: m.compressedCount,
@@ -237,10 +290,12 @@ export interface BuiltBackupArchive {
 export async function buildBackupArchiveBytes(
   workspace: Workspace,
   rawScope: BackupScopeConfig,
-  password: string = ''
+  password: string = '',
+  includeSecrets: boolean = true
 ): Promise<BuiltBackupArchive> {
   const scope = normalizeBackupScope(rawScope);
-  const secrets = await readScopedSecrets(workspace, scope);
+  const emptySecrets: Record<string, string> = {};
+  const secrets: Record<string, string> = includeSecrets ? await readScopedSecrets(workspace, scope) : emptySecrets;
   const hydrated: HydratedBackupChats = scope.chats
     ? await hydrateWorkspaceAttachmentsForBackup(workspace.conversations, scope.attachments)
     : { chats: [], zipFiles: [] };
@@ -647,6 +702,84 @@ async function unwrapEncryptedBytes(
   return rawBytes;
 }
 
+function isSafeLocalAttachmentPath(path: string, filesDir: string): boolean {
+  if (!path || !filesDir || path.indexOf('..') >= 0 || path.indexOf('\0') >= 0) {
+    return false;
+  }
+  const attPrefix = filesDir + '/attachments/';
+  const mediaPrefix = filesDir + '/media/';
+  return path.startsWith(attPrefix) || path.startsWith(mediaPrefix);
+}
+
+async function remapAndSanitizeAttachment(
+  att: Attachment,
+  extractedMap: Map<string, string>,
+  filesDir: string
+): Promise<void> {
+  if (att.filePath) {
+    const base = att.filePath.split('/').pop() || '';
+    const extracted = base ? (extractedMap.get('upload/' + base) || extractedMap.get('images/' + base)) : undefined;
+    if (extracted) {
+      att.filePath = extracted;
+      att.textFilePath = undefined;
+    } else if (isSafeLocalAttachmentPath(att.filePath, filesDir)) {
+      let exists = false;
+      try { exists = await fs.access(att.filePath); } catch (_) {}
+      if (!exists) {
+        att.filePath = undefined;
+      }
+    } else {
+      att.filePath = undefined;
+    }
+  }
+  if (att.textFilePath) {
+    if (isSafeLocalAttachmentPath(att.textFilePath, filesDir)) {
+      let exists = false;
+      try { exists = await fs.access(att.textFilePath); } catch (_) {}
+      if (!exists) {
+        att.textFilePath = undefined;
+      }
+    } else {
+      att.textFilePath = undefined;
+    }
+  }
+}
+
+async function remapAndSanitizeImportedConversations(
+  conversations: Conversation[] | undefined,
+  extractedMap: Map<string, string>,
+  filesDir: string
+): Promise<void> {
+  if (!conversations || !conversations.length) return;
+  for (let ci = 0; ci < conversations.length; ci++) {
+    const msgs = conversations[ci].messages || [];
+    for (let mi = 0; mi < msgs.length; mi++) {
+      const m = msgs[mi];
+      if (m.attachment) await remapAndSanitizeAttachment(m.attachment, extractedMap, filesDir);
+      if (m.attachments) {
+        for (let i = 0; i < m.attachments.length; i++) {
+          await remapAndSanitizeAttachment(m.attachments[i], extractedMap, filesDir);
+        }
+      }
+      if (m.generatedImages) {
+        for (let i = 0; i < m.generatedImages.length; i++) {
+          await remapAndSanitizeAttachment(m.generatedImages[i], extractedMap, filesDir);
+        }
+      }
+      if (m.versions) {
+        for (let vi = 0; vi < m.versions.length; vi++) {
+          const imgs = m.versions[vi].generatedImages;
+          if (imgs) {
+            for (let i = 0; i < imgs.length; i++) {
+              await remapAndSanitizeAttachment(imgs[i], extractedMap, filesDir);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 export async function importBackupBytes(
   context: common.UIAbilityContext | undefined,
   current: Workspace,
@@ -664,19 +797,21 @@ export async function importBackupBytes(
 
   let parsed: ParsedBackupData | undefined = undefined;
   let restoredFileCount = 0;
+  let extractedPathMap = new Map<string, string>();
 
   if (isZip) {
     const entries = listZipEntries(unwrapped);
-    const extractedMap: ExtractedAttachmentResult = (context && normScope.attachments)
-      ? await extractZipAttachments(context.filesDir, unwrapped, entries)
-      : { pathMap: new Map<string, string>(), count: 0 };
-    restoredFileCount = extractedMap.count;
 
     // 1. Native lossless Harmony workspace inside ZIP?
     const harmonyEntry = findZipEntry(entries, 'kelivo_harmony_workspace.json');
     if (harmonyEntry && forcedSource !== 'cherry' && forcedSource !== 'chatbox') {
       const hJson = decoder.decodeToString(await extractZipEntryBytes(unwrapped, harmonyEntry));
       parsed = await parseHarmonyBackupJsonAsync(hJson);
+      if (context && normScope.chats && normScope.attachments && parsed.sourceScope?.attachments !== false) {
+        const extracted = await extractZipAttachments(context.filesDir, unwrapped, entries);
+        extractedPathMap = extracted.pathMap;
+        restoredFileCount = extracted.count;
+      }
     }
 
     // 2. Chatbox v2 ZIP?
@@ -714,8 +849,13 @@ export async function importBackupBytes(
           parsed = { sourceName: 'Kelivo (Android)', secretsToStore: {} };
         }
         if (dbEntry && context) {
+          if (normScope.chats && normScope.attachments) {
+            const extracted = await extractZipAttachments(context.filesDir, unwrapped, entries);
+            extractedPathMap = extracted.pathMap;
+            restoredFileCount = extracted.count;
+          }
           const dbRaw = await extractZipEntryBytes(unwrapped, dbEntry);
-          parsed.conversations = await readAndroidSqliteChats(context, dbRaw, extractedMap.pathMap);
+          parsed.conversations = await readAndroidSqliteChats(context, dbRaw, extractedPathMap);
         } else if (chatsEntry) {
           const cText = decoder.decodeToString(await extractZipEntryBytes(unwrapped, chatsEntry));
           parsed.conversations = parseAndroidChatsJson(cText);
@@ -763,6 +903,14 @@ export async function importBackupBytes(
     }
   }
 
+  if (parsed.conversations) {
+    await remapAndSanitizeImportedConversations(
+      parsed.conversations,
+      extractedPathMap,
+      context ? context.filesDir : ''
+    );
+  }
+
   const out: ApplyRestoreOutput = applyScopedRestore(
     current,
     parsed,
@@ -770,6 +918,16 @@ export async function importBackupBytes(
     mode,
     (): string => util.generateRandomUUID(true)
   );
+  if (context && out.workspace.workspaces && out.workspace.workspaces.length > 0) {
+    const wsBase = context.filesDir + '/workspaces/';
+    for (let i = 0; i < out.workspace.workspaces.length; i++) {
+      const w = out.workspace.workspaces[i];
+      if (!w.rootPath || w.rootPath.indexOf('..') >= 0 || !w.rootPath.startsWith(wsBase)) {
+        const safeId = (w.id || util.generateRandomUUID(true)).replace(/[^A-Za-z0-9._-]/g, '_');
+        w.rootPath = wsBase + safeId;
+      }
+    }
+  }
   await persistSecretsMap(out.secretsToStore);
   out.stats.files = restoredFileCount;
   return {
@@ -798,6 +956,22 @@ export async function restoreFromBackupPayload(
 }
 
 // ===== Local Copies / Snapshots =====
+const LOCAL_SNAPSHOT_VAULT_ALIAS = 'local-snapshot-vault-v1';
+
+async function getOrCreateLocalSnapshotKey(): Promise<string> {
+  try {
+    const existing = await readVaultMasterKey(LOCAL_SNAPSHOT_VAULT_ALIAS);
+    if (existing && existing.length >= 32) {
+      return existing;
+    }
+    const fresh = bytesToHex(await randomBytes(32));
+    await storeVaultMasterKey(LOCAL_SNAPSHOT_VAULT_ALIAS, fresh);
+    return fresh;
+  } catch (_) {
+    return '';
+  }
+}
+
 export async function createLocalSnapshot(
   filesDir: string,
   workspace: Workspace,
@@ -807,7 +981,6 @@ export async function createLocalSnapshot(
   const dir = filesDir + '/snapshots';
   await ensureDir(dir);
   const id = util.generateRandomUUID(true);
-  const fileName = 'snap-' + reason + '-' + Date.now() + '.zip';
   const cfg = workspace.backupConfig || defaultBackupConfig();
   const snapScope = normalizeBackupScope({
     chats: true,
@@ -826,7 +999,11 @@ export async function createLocalSnapshot(
     speech: true,
     settings: true
   });
-  const built = await buildBackupArchiveBytes(workspace, snapScope, '');
+  const snapshotKey = await getOrCreateLocalSnapshotKey();
+  const encryptedAtRest = snapshotKey.length > 0;
+  const fileName = 'snap-' + reason + '-' + Date.now() + (encryptedAtRest ? '.kbackup' : '.zip');
+  // Never persist plaintext secrets into unencrypted snapshots if AssetStore is locked/unavailable
+  const built = await buildBackupArchiveBytes(workspace, snapScope, snapshotKey, encryptedAtRest);
   await writeBinaryFile(dir + '/' + fileName, built.bytes);
 
   let msgCount = 0;
@@ -842,7 +1019,7 @@ export async function createLocalSnapshot(
     createdAt: Date.now(),
     sizeBytes: built.bytes.length,
     reason,
-    encrypted: false,
+    encrypted: encryptedAtRest,
     pinned: pinned || reason === 'pre_restore',
     conversationCount: workspace.conversations.filter((c: Conversation): boolean => !c.ephemeral).length,
     messageCount: msgCount
@@ -911,7 +1088,16 @@ async function pruneSnapshots(
 }
 
 export async function readLocalSnapshotBytes(filesDir: string, fileName: string): Promise<Uint8Array> {
-  return readBinaryFile(filesDir + '/snapshots/' + fileName);
+  const raw = await readBinaryFile(filesDir + '/snapshots/' + fileName);
+  if (isKelivencBytes(raw)) {
+    try {
+      const vaultKey = await readVaultMasterKey(LOCAL_SNAPSHOT_VAULT_ALIAS);
+      if (vaultKey) {
+        return await decryptKelivencBytes(raw, vaultKey);
+      }
+    } catch (_) {}
+  }
+  return raw;
 }
 
 /** Read-only conversation browser helper for local backup copies without modifying workspace or attachments. */
@@ -1006,17 +1192,55 @@ export async function deleteLocalSnapshotFile(filesDir: string, fileName: string
   } catch (_) {}
 }
 
+async function stripSecretsFromExportedSnapshotBytes(rawBytes: Uint8Array): Promise<Uint8Array> {
+  const isZip = rawBytes.length >= 4 && rawBytes[0] === 0x50 && rawBytes[1] === 0x4b;
+  const decoder = util.TextDecoder.create('utf-8', { fatal: false });
+  const encoder = util.TextEncoder.create('utf-8');
+  if (isZip) {
+    const entries = listZipEntries(rawBytes);
+    const sanitizedEntries: ZipWriteEntry[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const norm = normalizeZipEntryPath(e.name);
+      if (!norm || norm === 'settings.json') continue;
+      const content = await extractZipEntryBytes(rawBytes, e);
+      if (norm === 'kelivo_harmony_workspace.json') {
+        try {
+          const parsed = JSON.parse(decoder.decodeToString(content)) as Record<string, Object>;
+          const emptySecrets: Record<string, string> = {};
+          parsed['secrets'] = emptySecrets;
+          sanitizedEntries.push({ name: norm, data: encoder.encodeInto(JSON.stringify(parsed)) });
+          continue;
+        } catch (_) {}
+      }
+      sanitizedEntries.push({ name: norm, data: content });
+    }
+    return buildZipBytes(sanitizedEntries);
+  }
+  try {
+    const text = decoder.decodeToString(rawBytes);
+    const parsed = JSON.parse(text) as Record<string, Object>;
+    if (parsed['secrets'] !== undefined) {
+      const emptySecrets: Record<string, string> = {};
+      parsed['secrets'] = emptySecrets;
+      return encoder.encodeInto(JSON.stringify(parsed));
+    }
+  } catch (_) {}
+  return rawBytes;
+}
+
 export async function exportLocalSnapshotToFile(
   context: common.UIAbilityContext,
   filesDir: string,
   meta: LocalSnapshotMeta
 ): Promise<boolean> {
-  const bytes = await readLocalSnapshotBytes(filesDir, meta.fileName);
+  const decrypted = await readLocalSnapshotBytes(filesDir, meta.fileName);
+  const safeBytes = await stripSecretsFromExportedSnapshotBytes(decrypted);
   const ext = meta.fileName.endsWith('.json') ? '.json' : '.zip';
   const name = 'kelivo_copy_' + new Date(meta.createdAt).toISOString().replace(/:/g, '-').slice(0, 19) + ext;
   const paths = await new picker.DocumentViewPicker(context).save({ newFileNames: [name] });
   if (!paths.length) return false;
-  await writeBinaryFile(paths[0], bytes);
+  await writeBinaryFile(paths[0], safeBytes);
   return true;
 }
 

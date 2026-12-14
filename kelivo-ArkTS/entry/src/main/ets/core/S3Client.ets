@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { S3BackupConfig, checkEndpoint } from './Models';
+import { applyProxyToHttpOptions } from './ProxyRuntime';
 import { bytesToHex, hmacSha256, sha256Hex } from './BackupCrypto';
 import {
   S3RemoteObject,
@@ -36,6 +37,9 @@ export class S3Client {
     const basePath = m[3].replace(/\/+$/, '');
     const bucket = this.cfg.bucket.trim();
     if (!bucket) throw new Error('请填写 S3 Bucket 名称');
+    if (!/^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$/i.test(bucket) || bucket.includes('..')) {
+      throw new Error('S3 Bucket 名称格式无效');
+    }
 
     const cleanKey = objectKey.replace(/^\/+/, '');
     let host = baseHost;
@@ -115,14 +119,17 @@ export class S3Client {
     const hdrs = await this.signedHeaders('GET', loc, query, '');
     const req = http.createHttp();
     try {
-      const resp = await req.request(loc.url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: hdrs,
         expectDataType: http.HttpDataType.STRING,
         connectTimeout: 15000,
         readTimeout: 30000,
+        maxRedirects: 0,
         usingCache: false
-      });
+      };
+      applyProxyToHttpOptions(opts, loc.url);
+      const resp = await req.request(loc.url, opts);
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         throw new Error('S3 列表失败 HTTP ' + resp.responseCode);
       }
@@ -151,15 +158,18 @@ export class S3Client {
     const req = http.createHttp();
     try {
       const bodyBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      const resp = await req.request(loc.url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.PUT,
         header: hdrs,
         extraData: bodyBuf,
         expectDataType: http.HttpDataType.STRING,
         connectTimeout: 15000,
         readTimeout: 60000,
+        maxRedirects: 0,
         usingCache: false
-      });
+      };
+      applyProxyToHttpOptions(opts, loc.url);
+      const resp = await req.request(loc.url, opts);
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         throw new Error('S3 上传失败 HTTP ' + resp.responseCode);
       }
@@ -179,15 +189,18 @@ export class S3Client {
     const hdrs = await this.signedHeaders('GET', loc, emptyQ, '');
     const req = http.createHttp();
     try {
-      const resp = await req.request(loc.url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: hdrs,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         maxLimit: 128 * 1024 * 1024,
         connectTimeout: 15000,
         readTimeout: 60000,
+        maxRedirects: 0,
         usingCache: false
-      });
+      };
+      applyProxyToHttpOptions(opts, loc.url);
+      const resp = await req.request(loc.url, opts);
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         throw new Error('S3 下载失败 HTTP ' + resp.responseCode);
       }
@@ -206,14 +219,17 @@ export class S3Client {
     const hdrs = await this.signedHeaders('DELETE', loc, emptyQ, '');
     const req = http.createHttp();
     try {
-      const resp = await req.request(loc.url, {
+      const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.DELETE,
         header: hdrs,
         expectDataType: http.HttpDataType.STRING,
         connectTimeout: 15000,
         readTimeout: 30000,
+        maxRedirects: 0,
         usingCache: false
-      });
+      };
+      applyProxyToHttpOptions(opts, loc.url);
+      const resp = await req.request(loc.url, opts);
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         throw new Error('S3 删除失败 HTTP ' + resp.responseCode);
       }
