@@ -7,6 +7,7 @@ import {
   BrowserHeaderPair,
   fetchValidatedBrowserResource,
   fetchWebPage,
+  injectBrowserNoWebSocketCspMeta,
   resolveAndValidatePublicIps,
   validateWebFetchUrl
 } from './WebSearch';
@@ -30,6 +31,37 @@ interface InterceptedWebRequestState {
 const MAX_BROWSER_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_BROWSER_RESPONSE_BYTES = 15 * 1024 * 1024;
 let swValidatedTransportInstalled: boolean = false;
+
+/**
+ * Injected at document start before page scripts execute so pages (including local loadData previews)
+ * cannot bypass the validated HTTP/HTTPS transport by opening raw ws:// or wss:// sockets to LAN hosts.
+ */
+export const BROWSER_BLOCK_WEBSOCKET_SCRIPT =
+  '(function(){' +
+  'var deny=function(){throw new Error("WebSocket is disabled by Kelivo security policy");};' +
+  'try{Object.defineProperty(globalThis,"WebSocket",{value:deny,writable:false,configurable:false});}catch(_){try{globalThis.WebSocket=deny;}catch(__){}}' +
+  'if(typeof globalThis.MozWebSocket!=="undefined"){try{Object.defineProperty(globalThis,"MozWebSocket",{value:deny,writable:false,configurable:false});}catch(_){}}' +
+  '})();';
+
+function buildBlockedWebSocketSchemeHandler(
+  onBlocked?: (url: string, reason: string) => void
+): webview.WebSchemeHandler {
+  const handler = new webview.WebSchemeHandler();
+  handler.onRequestStart((
+    request: webview.WebSchemeHandlerRequest,
+    resourceHandler: webview.WebResourceHandler
+  ): boolean => {
+    const reqUrl = request.getRequestUrl();
+    if (onBlocked) {
+      onBlocked(reqUrl, '出于安全限制，内置浏览器已禁用 WebSocket 连接');
+    }
+    try {
+      resourceHandler.didFail(WebNetErrorList.ERR_BLOCKED_BY_CLIENT, true);
+    } catch (_) {}
+    return true;
+  });
+  return handler;
+}
 
 function httpStatusTextForCode(code: number): string {
   switch (code) {
@@ -138,7 +170,9 @@ function buildValidatedWebSchemeHandler(
       }
       for (let i = 0; i < result.headers.length; i++) {
         try {
-          webResp.setHeaderByName(result.headers[i].name, result.headers[i].value, false);
+          const h = result.headers[i];
+          const overwrite = h.name.toLowerCase() === 'content-security-policy';
+          webResp.setHeaderByName(h.name, h.value, overwrite);
         } catch (_) {}
       }
       webResp.setNetErrorCode(WebNetErrorList.NET_OK);
@@ -285,12 +319,22 @@ export class BrowserAgentManager {
     const handler = buildValidatedWebSchemeHandler(onBlocked, onMainFrameResolved);
     tab.controller.setWebSchemeHandler('http', handler);
     tab.controller.setWebSchemeHandler('https', handler);
+    try {
+      const wsBlocker = buildBlockedWebSocketSchemeHandler(onBlocked);
+      tab.controller.setWebSchemeHandler('ws', wsBlocker);
+      tab.controller.setWebSchemeHandler('wss', wsBlocker);
+    } catch (_) {}
     tab.transportAttached = true;
     if (!swValidatedTransportInstalled) {
       try {
         const swHandler = buildValidatedWebSchemeHandler();
         webview.WebviewController.setServiceWorkerWebSchemeHandler('http', swHandler);
         webview.WebviewController.setServiceWorkerWebSchemeHandler('https', swHandler);
+        try {
+          const swWsBlocker = buildBlockedWebSocketSchemeHandler();
+          webview.WebviewController.setServiceWorkerWebSchemeHandler('ws', swWsBlocker);
+          webview.WebviewController.setServiceWorkerWebSchemeHandler('wss', swWsBlocker);
+        } catch (_) {}
         swValidatedTransportInstalled = true;
       } catch (_) {}
     }
@@ -398,9 +442,10 @@ export class BrowserAgentManager {
         } catch (_) {}
       }
       const content = secretValues.length > 0 ? redactEnvSecrets(rawContent, secretValues) : rawContent;
-      const html = relPath.toLowerCase().endsWith('.html') || relPath.toLowerCase().endsWith('.htm')
+      const rawHtml = relPath.toLowerCase().endsWith('.html') || relPath.toLowerCase().endsWith('.htm')
         ? content
         : `<!doctype html><html><body style="font-family:sans-serif;padding:16px"><pre>${content.replace(/</g, '&lt;')}</pre></body></html>`;
+      const html = injectBrowserNoWebSocketCspMeta(rawHtml);
       tab.url = url;
       tab.title = relPath;
       tab.htmlContent = html;
@@ -441,12 +486,13 @@ export class BrowserAgentManager {
   }
 
   renderHtmlInTab(tab: BrowserTab, html: string, title: string = 'HTML 渲染'): void {
+    const safeHtml = injectBrowserNoWebSocketCspMeta(html);
     tab.title = title;
     tab.url = 'about:kelivo-render';
-    tab.htmlContent = html;
+    tab.htmlContent = safeHtml;
     if (tab.attached) {
       try {
-        tab.controller.loadData(html, 'text/html', 'UTF-8', 'https://kelivo.local/');
+        tab.controller.loadData(safeHtml, 'text/html', 'UTF-8', 'https://kelivo.local/');
       } catch (_) {}
     }
     this.notify();

@@ -555,6 +555,173 @@ function extractHeaderValue(headerObj: Object | undefined, targetLowerName: stri
   return '';
 }
 
+export function parseDeclaredContentLength(headers: Object | undefined): number {
+  const raw = extractHeaderValue(headers, 'content-length');
+  if (!raw || !/^\d+$/.test(raw)) {
+    return -1;
+  }
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < 0) {
+    return -1;
+  }
+  return n;
+}
+
+export class BoundedByteAccumulator {
+  private readonly maxBytes: number;
+  private chunks: Uint8Array[] = [];
+  private size: number = 0;
+  private exceeded: boolean = false;
+
+  constructor(maxBytes: number) {
+    this.maxBytes = Math.max(0, Math.floor(maxBytes));
+  }
+
+  append(chunk: Uint8Array): boolean {
+    if (this.exceeded) {
+      return false;
+    }
+    if (chunk.byteLength === 0) {
+      return true;
+    }
+    if (this.size + chunk.byteLength > this.maxBytes) {
+      this.exceeded = true;
+      this.chunks = [];
+      this.size = 0;
+      return false;
+    }
+    // Copy incoming chunk so transport buffer reuse cannot corrupt accumulated data
+    const copy = new Uint8Array(chunk.byteLength);
+    copy.set(chunk);
+    this.chunks.push(copy);
+    this.size += copy.byteLength;
+    return true;
+  }
+
+  isExceeded(): boolean {
+    return this.exceeded;
+  }
+
+  totalBytes(): number {
+    return this.size;
+  }
+
+  toUint8Array(): Uint8Array {
+    if (this.size === 0) {
+      return new Uint8Array(0);
+    }
+    const merged = new Uint8Array(this.size);
+    let offset = 0;
+    for (let i = 0; i < this.chunks.length; i++) {
+      merged.set(this.chunks[i], offset);
+      offset += this.chunks[i].byteLength;
+    }
+    return merged;
+  }
+}
+
+async function executeRcpBoundedFetch(
+  currentUrl: string,
+  method: string,
+  hdrs: rcp.RequestHeaders,
+  dnsCfg: rcp.DnsConfiguration | undefined,
+  bodyBuf: ArrayBuffer | undefined,
+  transferTimeoutMs: number,
+  maxBytes: number,
+  limitErrorMsg: string
+): Promise<SingleHopRawResponse> {
+  const acc = new BoundedByteAccumulator(maxBytes);
+  let sizeExceeded = false;
+  let activeReq: rcp.Request | undefined = undefined;
+  const upperMethod = method.toUpperCase();
+
+  const session = rcp.createSession({
+    requestConfiguration: {
+      dns: dnsCfg,
+      transfer: {
+        autoRedirect: false,
+        timeout: { connectMs: 12000, transferMs: transferTimeoutMs }
+      },
+      proxy: 'no-proxy',
+      tracing: {
+        httpEventsHandler: {
+          onHeaderReceive: (headers: rcp.ResponseHeaders): void => {
+            if (upperMethod === 'HEAD') {
+              return;
+            }
+            const declared = parseDeclaredContentLength(headers as Object);
+            if (declared > maxBytes) {
+              sizeExceeded = true;
+              try {
+                if (activeReq) {
+                  session.cancel(activeReq);
+                } else {
+                  session.cancel();
+                }
+              } catch (_) {}
+            }
+          },
+          onDataReceive: (incomingData: ArrayBuffer): number => {
+            const len = incomingData.byteLength;
+            if (sizeExceeded) {
+              return len;
+            }
+            if (!acc.append(new Uint8Array(incomingData))) {
+              sizeExceeded = true;
+              try {
+                if (activeReq) {
+                  session.cancel(activeReq);
+                } else {
+                  session.cancel();
+                }
+              } catch (_) {}
+            }
+            return len;
+          }
+        }
+      }
+    }
+  });
+  try {
+    const req = bodyBuf !== undefined
+      ? new rcp.Request(currentUrl, upperMethod as rcp.HttpMethod, hdrs, bodyBuf)
+      : new rcp.Request(currentUrl, upperMethod as rcp.HttpMethod, hdrs);
+    activeReq = req;
+    let resp: rcp.Response;
+    try {
+      resp = await session.fetch(req);
+    } catch (err) {
+      if (sizeExceeded || acc.isExceeded()) {
+        throw new Error(limitErrorMsg);
+      }
+      throw err as Error;
+    }
+    if (sizeExceeded || acc.isExceeded()) {
+      throw new Error(limitErrorMsg);
+    }
+    if (upperMethod !== 'HEAD') {
+      const declared = parseDeclaredContentLength(resp.headers as Object);
+      if (declared > maxBytes) {
+        throw new Error(limitErrorMsg);
+      }
+    }
+    let bin: Uint8Array;
+    if (acc.totalBytes() > 0) {
+      bin = acc.toUint8Array();
+    } else if (resp.body && resp.body.byteLength > 0) {
+      if (resp.body.byteLength > maxBytes) {
+        throw new Error(limitErrorMsg);
+      }
+      bin = new Uint8Array(resp.body);
+    } else {
+      bin = new Uint8Array(0);
+    }
+    return { statusCode: resp.statusCode, headers: resp.headers as Object, binaryBody: bin };
+  } finally {
+    session.close();
+  }
+}
+
 async function executeValidatedSingleHop(
   currentUrl: string,
   parts: ParsedFetchUrlParts,
@@ -563,9 +730,12 @@ async function executeValidatedSingleHop(
   maxBytes: number,
   extraHeaders?: Record<string, string>
 ): Promise<SingleHopRawResponse> {
+  const limitErr = (expectBinary ? '下载内容超过大小限制 (' : '响应内容超过大小限制 (') +
+    Math.round(maxBytes / (1024 * 1024)) + ' MB)';
+
   if (!isIpLiteralHost(parts.host)) {
-    // Pin the exact pre-validated public IP(s) via RCP StaticDnsRule so the TLS/TCP socket
-    // cannot be diverted to a private/loopback address via DNS rebinding.
+    // Pin the exact pre-validated public IP(s) via RCP StaticDnsRule and stream chunks with an
+    // incremental byte cap so oversized responses are aborted before buffering in memory.
     const hdrs: rcp.RequestHeaders = {
       'user-agent': 'Mozilla/5.0 (HarmonyOS; kelivo/1.0)',
       'accept': expectBinary ? '*/*' : 'text/html,application/xhtml+xml,text/plain,application/json,*/*'
@@ -576,47 +746,33 @@ async function executeValidatedSingleHop(
         hdrs[ek[i].toLowerCase()] = extraHeaders[ek[i]];
       }
     }
-    const session = rcp.createSession({
-      requestConfiguration: {
-        dns: {
-          dnsRules: [buildPinnedFetchDnsRule(parts.bareHost, parts.port, validatedIps)],
-          happyEyeballOnDnsRule: true
-        },
-        transfer: {
-          autoRedirect: false,
-          timeout: { connectMs: 12000, transferMs: expectBinary ? 60000 : 20000 }
-        },
-        proxy: 'no-proxy'
-      }
-    });
-    try {
-      const req = new rcp.Request(currentUrl, 'GET', hdrs);
-      const resp = await session.fetch(req);
-      if (expectBinary) {
-        const buf = resp.body;
-        const bin = buf ? new Uint8Array(buf) : new Uint8Array(0);
-        if (bin.length > maxBytes) {
-          throw new Error('下载内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
-        }
-        return { statusCode: resp.statusCode, headers: resp.headers as Object, binaryBody: bin };
-      }
-      const buf = resp.body;
-      if (buf && buf.byteLength > maxBytes) {
-        throw new Error('响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
-      }
-      const txt = buf
-        ? util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(new Uint8Array(buf))
-        : (resp.toString() || '');
-      return { statusCode: resp.statusCode, headers: resp.headers as Object, textBody: txt };
-    } finally {
-      session.close();
+    const dnsCfg: rcp.DnsConfiguration = {
+      dnsRules: [buildPinnedFetchDnsRule(parts.bareHost, parts.port, validatedIps)],
+      happyEyeballOnDnsRule: true
+    };
+    const rawResp = await executeRcpBoundedFetch(
+      currentUrl,
+      'GET',
+      hdrs,
+      dnsCfg,
+      undefined,
+      expectBinary ? 60000 : 20000,
+      maxBytes,
+      limitErr
+    );
+    if (expectBinary) {
+      return rawResp;
     }
+    const bin = rawResp.binaryBody || new Uint8Array(0);
+    const txt = util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(bin);
+    return { statusCode: rawResp.statusCode, headers: rawResp.headers, textBody: txt };
   }
 
   // Canonical public IP literal (no DNS resolution on client or proxy): http supports both HTTP & SOCKS5 proxies.
   const req = http.createHttp();
   try {
     const opts = buildWebFetchHttpOptions(currentUrl);
+    opts.maxLimit = maxBytes;
     if (extraHeaders) {
       const merged: Record<string, string> = {};
       const baseHdrs = opts.header as Record<string, string>;
@@ -630,7 +786,6 @@ async function executeValidatedSingleHop(
     }
     if (expectBinary) {
       opts.expectDataType = http.HttpDataType.ARRAY_BUFFER;
-      opts.maxLimit = maxBytes;
       opts.readTimeout = 60000;
     }
     const response = await req.request(currentUrl, opts);
@@ -639,11 +794,15 @@ async function executeValidatedSingleHop(
         ? new Uint8Array(response.result)
         : new Uint8Array(0);
       if (bin.length > maxBytes) {
-        throw new Error('下载内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+        throw new Error(limitErr);
       }
       return { statusCode: response.responseCode, headers: response.header as Object, binaryBody: bin };
     }
-    return { statusCode: response.responseCode, headers: response.header as Object, textBody: String(response.result || '') };
+    const textBody = String(response.result || '');
+    if (textBody.length > maxBytes) {
+      throw new Error(limitErr);
+    }
+    return { statusCode: response.responseCode, headers: response.header as Object, textBody };
   } finally {
     req.destroy();
   }
@@ -975,6 +1134,50 @@ export function computeBrowserRedirectStep(
   };
 }
 
+export const BROWSER_NO_WEBSOCKET_CSP = 'connect-src http: https: data: blob:';
+const BROWSER_NO_WEBSOCKET_CSP_META =
+  '<meta http-equiv="Content-Security-Policy" content="' + BROWSER_NO_WEBSOCKET_CSP + '">';
+
+export function mergeBrowserSecurityCspHeaders(headers: Array<BrowserHeaderPair>): Array<BrowserHeaderPair> {
+  const out: Array<BrowserHeaderPair> = [];
+  const existingPolicies: string[] = [];
+  for (let i = 0; i < headers.length; i++) {
+    const h = headers[i];
+    if (h.name.toLowerCase() === 'content-security-policy') {
+      const clean = h.value.replace(/[\r\n\0]+/g, ' ').replace(/,+\s*$/, '').trim();
+      if (clean.length > 0) {
+        existingPolicies.push(clean);
+      }
+    } else {
+      out.push(h);
+    }
+  }
+  existingPolicies.push(BROWSER_NO_WEBSOCKET_CSP);
+  out.push({
+    name: 'Content-Security-Policy',
+    value: existingPolicies.join(', ')
+  });
+  return out;
+}
+
+export function injectBrowserNoWebSocketCspMeta(html: string): string {
+  const src = html || '';
+  if (src.indexOf(BROWSER_NO_WEBSOCKET_CSP_META) >= 0) {
+    return src;
+  }
+  const headMatch = /<head(?:\s[^>]*)?>/i.exec(src);
+  if (headMatch) {
+    const insertAt = headMatch.index + headMatch[0].length;
+    return src.slice(0, insertAt) + BROWSER_NO_WEBSOCKET_CSP_META + src.slice(insertAt);
+  }
+  const htmlMatch = /<html(?:\s[^>]*)?>/i.exec(src);
+  if (htmlMatch) {
+    const insertAt = htmlMatch.index + htmlMatch[0].length;
+    return src.slice(0, insertAt) + '<head>' + BROWSER_NO_WEBSOCKET_CSP_META + '</head>' + src.slice(insertAt);
+  }
+  return BROWSER_NO_WEBSOCKET_CSP_META + src;
+}
+
 function mapHttpRequestMethod(method: string): http.RequestMethod {
   switch (method) {
     case 'HEAD': return http.RequestMethod.HEAD;
@@ -995,6 +1198,7 @@ async function executeValidatedBrowserHop(
   body: Uint8Array | undefined,
   maxBytes: number
 ): Promise<SingleHopRawResponse> {
+  const limitErr = '响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)';
   const useRcp = !isIpLiteralHost(parts.host) ||
     (method === 'PATCH' && resolveEffectiveProxy(undefined, undefined, currentUrl) === undefined);
 
@@ -1012,33 +1216,19 @@ async function executeValidatedBrowserHop(
         happyEyeballOnDnsRule: true
       }
       : undefined;
-    const session = rcp.createSession({
-      requestConfiguration: {
-        dns: dnsCfg,
-        transfer: {
-          autoRedirect: false,
-          timeout: { connectMs: 12000, transferMs: 25000 }
-        },
-        proxy: 'no-proxy'
-      }
-    });
-    try {
-      const bodyBuf: ArrayBuffer | undefined = (body && body.byteLength > 0)
-        ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
-        : undefined;
-      const req = bodyBuf !== undefined
-        ? new rcp.Request(currentUrl, method as rcp.HttpMethod, hdrs, bodyBuf)
-        : new rcp.Request(currentUrl, method as rcp.HttpMethod, hdrs);
-      const resp = await session.fetch(req);
-      const buf = resp.body;
-      const bin = buf ? new Uint8Array(buf) : new Uint8Array(0);
-      if (bin.length > maxBytes) {
-        throw new Error('响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
-      }
-      return { statusCode: resp.statusCode, headers: resp.headers as Object, binaryBody: bin };
-    } finally {
-      session.close();
-    }
+    const bodyBuf: ArrayBuffer | undefined = (body && body.byteLength > 0)
+      ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+      : undefined;
+    return executeRcpBoundedFetch(
+      currentUrl,
+      method,
+      hdrs,
+      dnsCfg,
+      bodyBuf,
+      25000,
+      maxBytes,
+      limitErr
+    );
   }
 
   if (method === 'PATCH') {
@@ -1067,7 +1257,7 @@ async function executeValidatedBrowserHop(
       ? new Uint8Array(response.result)
       : new Uint8Array(0);
     if (bin.length > maxBytes) {
-      throw new Error('响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+      throw new Error(limitErr);
     }
     return { statusCode: response.responseCode, headers: response.header as Object, binaryBody: bin };
   } finally {
@@ -1143,7 +1333,7 @@ export async function fetchValidatedBrowserResource(
     return {
       finalUrl: currentUrl,
       statusCode: hopResp.statusCode,
-      headers: filterForwardedResponseHeaders(hopResp.headers),
+      headers: mergeBrowserSecurityCspHeaders(filterForwardedResponseHeaders(hopResp.headers)),
       mimeType,
       encoding,
       body

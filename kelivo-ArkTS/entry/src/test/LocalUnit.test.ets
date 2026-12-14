@@ -266,15 +266,20 @@ import {
   serializeCustomThemeFromAccent
 } from '../main/ets/core/Api26Utils';
 import {
+  BROWSER_NO_WEBSOCKET_CSP,
+  BoundedByteAccumulator,
   assertProxyModeFetchAllowed,
   buildPinnedFetchDnsRule,
   buildSearchHttpOptions,
   buildWebFetchHttpOptions,
   computeBrowserRedirectStep,
   filterForwardedResponseHeaders,
+  injectBrowserNoWebSocketCspMeta,
   isBlockedFetchHost,
+  mergeBrowserSecurityCspHeaders,
   normalizeBrowserRequestHeaders,
   parseContentTypeHeader,
+  parseDeclaredContentLength,
   resolveRedirectUrl,
   validateWebFetchUrl
 } from '../main/ets/core/WebSearch';
@@ -4035,6 +4040,63 @@ export default function localUnitTest() {
       expect(forwarded.some((h): boolean => h.name.toLowerCase() === 'content-encoding')).assertFalse();
       expect(forwarded.some((h): boolean => h.name.toLowerCase() === 'transfer-encoding')).assertFalse();
       expect(forwarded.some((h): boolean => h.name.toLowerCase() === 'set-cookie' && h.value === 'b=2; Path=/')).assertTrue();
+    });
+
+    it('codex_review_round5_bounded_streaming_and_websocket_csp_blocking', 0, () => {
+      // 1. Declared Content-Length parsing for pre-body rejection
+      const lenHdrs: Record<string, Object> = { 'Content-Length': '20971520' };
+      expect(parseDeclaredContentLength(lenHdrs)).assertEqual(20971520);
+      const badLenHdrs: Record<string, Object> = { 'Content-Length': 'chunked' };
+      expect(parseDeclaredContentLength(badLenHdrs)).assertEqual(-1);
+      expect(parseDeclaredContentLength(undefined)).assertEqual(-1);
+
+      // 2. BoundedByteAccumulator rejects chunks exceeding cap and releases buffered chunks immediately
+      const acc = new BoundedByteAccumulator(8);
+      const chunk1 = new Uint8Array([1, 2, 3, 4]);
+      expect(acc.append(chunk1)).assertTrue();
+      // Mutating caller buffer after append must not corrupt accumulated copy
+      chunk1[0] = 99;
+      expect(acc.append(new Uint8Array([5, 6, 7, 8]))).assertTrue();
+      expect(acc.totalBytes()).assertEqual(8);
+      expect(acc.isExceeded()).assertFalse();
+      const merged = acc.toUint8Array();
+      expect(merged.length).assertEqual(8);
+      expect(merged[0]).assertEqual(1);
+      expect(merged[7]).assertEqual(8);
+
+      // Pushing 1 byte past cap fails, marks exceeded, and drops buffered bytes
+      expect(acc.append(new Uint8Array([9]))).assertFalse();
+      expect(acc.isExceeded()).assertTrue();
+      expect(acc.totalBytes()).assertEqual(0);
+      expect(acc.toUint8Array().length).assertEqual(0);
+
+      // 3. CSP header merging preserves site policy while intersecting connect-src without ws:/wss:
+      const mergedWithSiteCsp = mergeBrowserSecurityCspHeaders([
+        { name: 'Cache-Control', value: 'no-store' },
+        { name: 'Content-Security-Policy', value: "default-src 'self'; connect-src * ws: wss:" }
+      ]);
+      const cspEntries = mergedWithSiteCsp.filter((h): boolean => h.name.toLowerCase() === 'content-security-policy');
+      expect(cspEntries.length).assertEqual(1);
+      expect(cspEntries[0].value).assertEqual(
+        "default-src 'self'; connect-src * ws: wss:, " + BROWSER_NO_WEBSOCKET_CSP
+      );
+
+      const mergedWithoutCsp = mergeBrowserSecurityCspHeaders([
+        { name: 'Content-Type', value: 'text/html' }
+      ]);
+      const cspOnly = mergedWithoutCsp.find((h): boolean => h.name.toLowerCase() === 'content-security-policy');
+      expect(cspOnly?.value).assertEqual(BROWSER_NO_WEBSOCKET_CSP);
+
+      // 4. Local loadData HTML gets idempotent no-WebSocket CSP meta tag
+      const docWithHead = '<!doctype html><html><head><title>T</title></head><body>Hi</body></html>';
+      const hardened = injectBrowserNoWebSocketCspMeta(docWithHead);
+      expect(hardened.includes('http-equiv="Content-Security-Policy"')).assertTrue();
+      expect(hardened.includes(BROWSER_NO_WEBSOCKET_CSP)).assertTrue();
+      expect(injectBrowserNoWebSocketCspMeta(hardened)).assertEqual(hardened);
+
+      const frag = '<div>hello</div>';
+      const hardenedFrag = injectBrowserNoWebSocketCspMeta(frag);
+      expect(hardenedFrag.startsWith('<meta http-equiv="Content-Security-Policy"')).assertTrue();
     });
   });
 }

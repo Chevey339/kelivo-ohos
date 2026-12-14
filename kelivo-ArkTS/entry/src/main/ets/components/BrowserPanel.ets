@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
-import { BrowserAgentManager, BrowserTab } from '../core/BrowserAgent';
+import { BROWSER_BLOCK_WEBSOCKET_SCRIPT, BrowserAgentManager, BrowserTab } from '../core/BrowserAgent';
 import { BrowserBookmark, LocalWorkspace } from '../core/Models';
 import { WebBlankScreenEvent, WebBlankScreenModifier } from '../core/RuntimeDiagnostics';
 import { openInDefaultBrowser } from '../core/SystemBridge';
@@ -372,6 +372,9 @@ export struct BrowserPanel {
               .domStorageAccess(true)
               .fileAccess(false)
               .geolocationAccess(false)
+              .javaScriptOnDocumentStart([
+                { script: BROWSER_BLOCK_WEBSOCKET_SCRIPT, scriptRules: ['*'] }
+              ])
               .attributeModifier(this.webBlankModifier)
               .onLoadIntercept((ev: OnLoadInterceptEvent): boolean => {
                 const reqUrl = ev.data ? ev.data.getRequestUrl() : '';
