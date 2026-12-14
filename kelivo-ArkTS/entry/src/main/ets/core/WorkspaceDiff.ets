@@ -3,6 +3,84 @@ export interface WorkspaceDiffLine {
   text: string;
 }
 
+export function isSafeSandboxId(rawId: string): boolean {
+  if (!rawId || rawId.length === 0 || rawId.length > 96) {
+    return false;
+  }
+  if (rawId !== rawId.trim() || rawId.indexOf('\0') >= 0 || rawId.indexOf('..') >= 0) {
+    return false;
+  }
+  if (rawId.endsWith('.')) {
+    return false;
+  }
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(rawId);
+}
+
+export function sanitizeSandboxWorkspaceId(rawId: string, makeFreshId: () => string): string {
+  const clean = (rawId || '').trim();
+  if (isSafeSandboxId(clean)) {
+    return clean;
+  }
+  const fresh = (makeFreshId() || '').replace(/[^A-Za-z0-9_-]/g, '');
+  return 'ws-' + (fresh.length > 0 ? fresh : String(Date.now()));
+}
+
+export function hasTraversalPathSegment(rawPath: string): boolean {
+  const normalized = (rawPath || '').replace(/\\/g, '/');
+  if (normalized.indexOf('\0') >= 0) {
+    return true;
+  }
+  const segs = normalized.split('/');
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i] === '.' || segs[i] === '..') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveRestoredWorkspaceRootPath(
+  filesDir: string,
+  rawRootPath: string,
+  workspaceId: string,
+  makeFreshId: () => string
+): string {
+  const baseDir = (filesDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const wsBase = baseDir + '/workspaces/';
+  const cleanRoot = (rawRootPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (cleanRoot.startsWith(wsBase) && !hasTraversalPathSegment(cleanRoot)) {
+    const child = cleanRoot.slice(wsBase.length);
+    if (child.indexOf('/') < 0 && isSafeSandboxId(child)) {
+      return wsBase + child;
+    }
+  }
+  const safeId = sanitizeSandboxWorkspaceId(workspaceId, makeFreshId);
+  return wsBase + safeId;
+}
+
+export function sanitizeAttachmentId(rawId: string, makeFreshId: () => string): string {
+  const clean = (rawId || '').trim();
+  if (clean.length > 0 && clean.length <= 96 && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(clean)) {
+    return clean;
+  }
+  const fresh = (makeFreshId() || '').replace(/[^A-Za-z0-9_-]/g, '');
+  return 'att_' + (fresh.length > 0 ? fresh : String(Date.now()));
+}
+
+export function buildSafeAttachmentTargetPath(
+  filesDir: string,
+  name: string,
+  makeFreshId: () => string
+): string {
+  const baseDir = (filesDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const rawParts = (name || '').split('.');
+  const rawExt = rawParts.length > 1 ? (rawParts[rawParts.length - 1] || '') : '';
+  const ext = rawExt.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 12) || 'bin';
+  const fresh = (makeFreshId() || '').replace(/[^A-Za-z0-9_-]/g, '');
+  const stem = 'att_' + (fresh.length > 0 ? fresh : String(Date.now()));
+  return baseDir + '/attachments/' + stem + '.' + ext;
+}
+
 /**
  * Resolves a relative path safely inside workspaceRoot and throws if it escapes the sandbox.
  */
@@ -10,6 +88,9 @@ export function resolveSafeWorkspacePath(workspaceRoot: string, relativePath: st
   const cleanRoot = workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
   if (cleanRoot.length === 0) {
     throw new Error('工作区根目录不能为空');
+  }
+  if (hasTraversalPathSegment(cleanRoot)) {
+    throw new Error('工作区根目录路径不安全');
   }
   const rawRel = (relativePath || '.').replace(/\\/g, '/').trim();
   if (rawRel.startsWith('/') || /^[A-Za-z]:/.test(rawRel)) {

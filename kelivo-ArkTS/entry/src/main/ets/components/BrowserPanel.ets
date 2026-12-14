@@ -48,13 +48,18 @@ export struct BrowserPanel {
     this.manager.onTabsChanged = undefined;
     for (let i = 0; i < this.manager.tabs.length; i++) {
       this.manager.tabs[i].attached = false;
+      this.manager.tabs[i].transportAttached = false;
     }
   }
 
-  private shouldBlockWebUrl(rawUrl: string): boolean {
+  private shouldBlockWebUrl(tab: BrowserTab, rawUrl: string): boolean {
     const trimmed = (rawUrl || '').trim();
     if (!trimmed || trimmed === 'about:blank' || trimmed.startsWith('https://kelivo.local/') || trimmed.startsWith('data:')) {
       return false;
+    }
+    if (!tab.transportAttached) {
+      this.statusTip = '浏览器安全网络拦截器未就绪，已阻止直接加载外部网页';
+      return true;
     }
     try {
       validateWebFetchUrl(trimmed);
@@ -360,26 +365,51 @@ export struct BrowserPanel {
         Stack() {
           ForEach(this.tabList, (tab: BrowserTab) => {
             Web({
-              src: tab.htmlContent.length > 0 ? 'about:blank' : tab.url,
+              src: 'about:blank',
               controller: tab.controller
             })
               .javaScriptAccess(true)
               .domStorageAccess(true)
+              .fileAccess(false)
+              .geolocationAccess(false)
               .attributeModifier(this.webBlankModifier)
               .onLoadIntercept((ev: OnLoadInterceptEvent): boolean => {
                 const reqUrl = ev.data ? ev.data.getRequestUrl() : '';
-                return this.shouldBlockWebUrl(reqUrl);
+                return this.shouldBlockWebUrl(tab, reqUrl);
               })
               .onControllerAttached(() => {
+                try {
+                  this.manager.attachTabTransport(
+                    tab,
+                    (_blockedUrl: string, reason: string): void => {
+                      this.statusTip = reason || '已拦截不安全或内网页面导航';
+                    },
+                    (finalUrl: string): void => {
+                      if (finalUrl && !finalUrl.startsWith('https://kelivo.local/')) {
+                        tab.url = finalUrl;
+                        if (tab.id === this.activeId) {
+                          this.addressBarText = finalUrl;
+                        }
+                      }
+                    }
+                  );
+                } catch (_) {
+                  tab.transportAttached = false;
+                }
                 tab.attached = true;
                 if (tab.htmlContent.length > 0) {
                   try {
                     tab.controller.loadData(tab.htmlContent, 'text/html', 'UTF-8', 'https://kelivo.local/');
                   } catch (_) {}
+                } else if (tab.url && tab.url !== 'about:blank') {
+                  this.manager.navigateTab(tab, tab.url, this.workspaces).catch((e: Object) => {
+                    this.statusTip = (e as Error)?.message || String(e);
+                  });
                 }
               })
               .onDisAppear(() => {
                 tab.attached = false;
+                tab.transportAttached = false;
               })
               .onPageBegin((ev) => {
                 if (tab.id === this.activeId) {

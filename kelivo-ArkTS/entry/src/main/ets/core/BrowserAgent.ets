@@ -1,9 +1,15 @@
-import { webview } from '@kit.ArkWeb';
+import { WebNetErrorList, webview } from '@kit.ArkWeb';
 import { EnvVar, LocalWorkspace } from './Models';
 import { newId, readKey } from './Storage';
 import { ToolExecutionOutput } from './ToolLoop';
 import { RegisteredTool } from './ToolRegistry';
-import { fetchWebPage, resolveAndValidatePublicIps, validateWebFetchUrl } from './WebSearch';
+import {
+  BrowserHeaderPair,
+  fetchValidatedBrowserResource,
+  fetchWebPage,
+  resolveAndValidatePublicIps,
+  validateWebFetchUrl
+} from './WebSearch';
 import { redactEnvSecrets } from './WorkspaceDiff';
 import { readWorkspaceText } from './WorkspaceTools';
 
@@ -14,6 +20,176 @@ export interface BrowserTab {
   htmlContent: string;
   controller: webview.WebviewController;
   attached: boolean;
+  transportAttached: boolean;
+}
+
+interface InterceptedWebRequestState {
+  stopped: boolean;
+}
+
+const MAX_BROWSER_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_BROWSER_RESPONSE_BYTES = 15 * 1024 * 1024;
+let swValidatedTransportInstalled: boolean = false;
+
+function httpStatusTextForCode(code: number): string {
+  switch (code) {
+    case 200: return 'OK';
+    case 201: return 'Created';
+    case 204: return 'No Content';
+    case 206: return 'Partial Content';
+    case 304: return 'Not Modified';
+    case 400: return 'Bad Request';
+    case 401: return 'Unauthorized';
+    case 403: return 'Forbidden';
+    case 404: return 'Not Found';
+    case 429: return 'Too Many Requests';
+    case 500: return 'Internal Server Error';
+    case 502: return 'Bad Gateway';
+    case 503: return 'Service Unavailable';
+    default: return code >= 200 && code < 400 ? 'OK' : 'Error';
+  }
+}
+
+function isSecurityBlockErrorMessage(msg: string): boolean {
+  return msg.indexOf('安全限制') >= 0 ||
+    msg.indexOf('内网') >= 0 ||
+    msg.indexOf('代理') >= 0 ||
+    msg.indexOf('重定向') >= 0 ||
+    msg.indexOf('仅支持') >= 0 ||
+    msg.indexOf('域名解析校验失败') >= 0 ||
+    msg.indexOf('未解析到目标域名的有效公网地址') >= 0;
+}
+
+async function readWebBodyStream(
+  stream: webview.WebHttpBodyStream | null,
+  maxBytes: number
+): Promise<Uint8Array | undefined> {
+  if (!stream) return undefined;
+  await stream.initialize();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (!stream.isEof()) {
+    const ab = await stream.read(65536);
+    if (!ab || ab.byteLength === 0) {
+      break;
+    }
+    total += ab.byteLength;
+    if (total > maxBytes) {
+      throw new Error('请求体超过允许上限');
+    }
+    chunks.push(new Uint8Array(ab));
+  }
+  if (total === 0) return undefined;
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    merged.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  return merged;
+}
+
+function buildValidatedWebSchemeHandler(
+  onBlocked?: (url: string, reason: string) => void,
+  onMainFrameResolved?: (finalUrl: string) => void
+): webview.WebSchemeHandler {
+  const handler = new webview.WebSchemeHandler();
+  const activeStates = new Map<webview.WebSchemeHandlerRequest, InterceptedWebRequestState>();
+
+  const processRequest = async (
+    request: webview.WebSchemeHandlerRequest,
+    resourceHandler: webview.WebResourceHandler,
+    state: InterceptedWebRequestState
+  ): Promise<void> => {
+    const reqUrl = request.getRequestUrl();
+    const method = (request.getRequestMethod() || 'GET').toUpperCase();
+    const isMainFrame = request.isMainFrame();
+    try {
+      const rawHeaders = request.getHeader();
+      const hdrPairs: Array<BrowserHeaderPair> = [];
+      if (rawHeaders) {
+        for (let i = 0; i < rawHeaders.length; i++) {
+          hdrPairs.push({
+            name: rawHeaders[i].headerKey || '',
+            value: rawHeaders[i].headerValue || ''
+          });
+        }
+      }
+      const bodyBytes = await readWebBodyStream(request.getHttpBodyStream(), MAX_BROWSER_UPLOAD_BYTES);
+      if (state.stopped) return;
+
+      const result = await fetchValidatedBrowserResource(
+        reqUrl,
+        method,
+        hdrPairs,
+        bodyBytes,
+        MAX_BROWSER_RESPONSE_BYTES
+      );
+      if (state.stopped) return;
+
+      const webResp = new webview.WebSchemeHandlerResponse();
+      const safeStatus = (result.statusCode >= 100 && result.statusCode <= 599) ? result.statusCode : 502;
+      webResp.setUrl(result.finalUrl);
+      webResp.setStatus(safeStatus);
+      webResp.setStatusText(httpStatusTextForCode(safeStatus));
+      webResp.setMimeType(result.mimeType);
+      if (result.encoding.length > 0) {
+        webResp.setEncoding(result.encoding);
+      }
+      for (let i = 0; i < result.headers.length; i++) {
+        try {
+          webResp.setHeaderByName(result.headers[i].name, result.headers[i].value, false);
+        } catch (_) {}
+      }
+      webResp.setNetErrorCode(WebNetErrorList.NET_OK);
+      resourceHandler.didReceiveResponse(webResp);
+      if (result.body.byteLength > 0) {
+        const ab = result.body.buffer.slice(result.body.byteOffset, result.body.byteOffset + result.body.byteLength);
+        resourceHandler.didReceiveResponseBody(ab);
+      }
+      resourceHandler.didFinish();
+      if (isMainFrame && onMainFrameResolved) {
+        onMainFrameResolved(result.finalUrl);
+      }
+    } catch (err) {
+      if (state.stopped) return;
+      const msg = (err as Error)?.message || String(err);
+      const isSecBlock = isSecurityBlockErrorMessage(msg);
+      if (isSecBlock && onBlocked && isMainFrame) {
+        onBlocked(reqUrl, msg);
+      }
+      try {
+        resourceHandler.didFail(
+          isSecBlock ? WebNetErrorList.ERR_BLOCKED_BY_CLIENT : WebNetErrorList.ERR_FAILED,
+          true
+        );
+      } catch (_) {}
+    } finally {
+      activeStates.delete(request);
+    }
+  };
+
+  handler.onRequestStart((
+    request: webview.WebSchemeHandlerRequest,
+    resourceHandler: webview.WebResourceHandler
+  ): boolean => {
+    const state: InterceptedWebRequestState = { stopped: false };
+    activeStates.set(request, state);
+    processRequest(request, resourceHandler, state).catch(() => {
+      activeStates.delete(request);
+    });
+    return true;
+  });
+
+  handler.onRequestStop((request: webview.WebSchemeHandlerRequest): void => {
+    const state = activeStates.get(request);
+    if (state) {
+      state.stopped = true;
+      activeStates.delete(request);
+    }
+  });
+
+  return handler;
 }
 
 const MAX_BROWSER_TABS = 8;
@@ -96,8 +272,28 @@ export class BrowserAgentManager {
       url,
       htmlContent: '',
       controller: new webview.WebviewController(),
-      attached: false
+      attached: false,
+      transportAttached: false
     };
+  }
+
+  attachTabTransport(
+    tab: BrowserTab,
+    onBlocked?: (url: string, reason: string) => void,
+    onMainFrameResolved?: (finalUrl: string) => void
+  ): void {
+    const handler = buildValidatedWebSchemeHandler(onBlocked, onMainFrameResolved);
+    tab.controller.setWebSchemeHandler('http', handler);
+    tab.controller.setWebSchemeHandler('https', handler);
+    tab.transportAttached = true;
+    if (!swValidatedTransportInstalled) {
+      try {
+        const swHandler = buildValidatedWebSchemeHandler();
+        webview.WebviewController.setServiceWorkerWebSchemeHandler('http', swHandler);
+        webview.WebviewController.setServiceWorkerWebSchemeHandler('https', swHandler);
+        swValidatedTransportInstalled = true;
+      } catch (_) {}
+    }
   }
 
   private notify(): void {
@@ -230,6 +426,12 @@ export class BrowserAgentManager {
     tab.url = url;
     tab.htmlContent = '';
     if (tab.attached) {
+      if (!url.startsWith('about:') && !tab.transportAttached) {
+        this.attachTabTransport(tab);
+      }
+      if (!url.startsWith('about:') && !tab.transportAttached) {
+        throw new Error('浏览器安全网络拦截器未就绪，已阻止直接加载外部网页');
+      }
       try {
         tab.controller.loadUrl(url);
       } catch (_) {}
@@ -284,8 +486,13 @@ export class BrowserAgentManager {
       if (action === 'new_tab') {
         const url = typeof args['url'] === 'string' ? (args['url'] as string) : 'https://duckduckgo.com';
         const title = typeof args['title'] === 'string' ? (args['title'] as string) : '新标签页';
-        const created = this.newTab(url, title);
-        await this.navigateTab(created, url, workspaces, envVars);
+        const created = this.newTab('about:blank', title);
+        try {
+          await this.navigateTab(created, url, workspaces, envVars);
+        } catch (err) {
+          this.closeTab(created.id);
+          throw err as Error;
+        }
         return { text: `已新建并切换到标签 ${created.id} -> ${created.url}` };
       }
 

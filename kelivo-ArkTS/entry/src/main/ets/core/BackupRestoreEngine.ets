@@ -31,6 +31,11 @@ import {
   normalizeUserProfileFields
 } from './MemoryLogic';
 import { ApplyRestoreOutput, ParsedBackupData } from './BackupCodecTypes';
+import {
+  hasTraversalPathSegment,
+  isSafeSandboxId,
+  sanitizeSandboxWorkspaceId
+} from './WorkspaceDiff';
 
 function collectExistingSecretRefs(ws: Workspace): Set<string> {
   const refs = new Set<string>();
@@ -184,11 +189,118 @@ export function applyScopedRestore(
   let importedProviders = 0;
   let importedAssistants = 0;
 
+  // Pre-sanitize incoming workspace IDs so traversal IDs ('.', '..', '../foo') are replaced with fresh safe IDs
+  // and any imported conversation / persona references are remapped consistently.
+  const wsIdRemap = new Map<string, string>();
+  const preparedWorkspaces: LocalWorkspace[] = [];
+  const shouldRestoreWorkspaces = allowCategory(scope.workspaces, Array.isArray(incoming.workspaces), srcScope?.workspaces);
+  if (shouldRestoreWorkspaces) {
+    const knownRootPaths = new Set<string>(
+      (current.workspaces || [])
+        .map((w: LocalWorkspace): string => w.rootPath)
+        .filter((p: string): boolean => p.length > 0 && !hasTraversalPathSegment(p))
+    );
+    const rawWsList = incoming.workspaces || [];
+    for (let i = 0; i < rawWsList.length; i++) {
+      const w = rawWsList[i];
+      const rawId = w.id || '';
+      const trimmedId = rawId.trim();
+      const safeId = sanitizeSandboxWorkspaceId(trimmedId, makeRefId);
+      if (rawId.length > 0 && safeId !== rawId) {
+        wsIdRemap.set(rawId, safeId);
+      }
+      if (trimmedId.length > 0 && safeId !== trimmedId) {
+        wsIdRemap.set(trimmedId, safeId);
+      }
+      const keepRoot = isHarmonySource && w.rootPath && !hasTraversalPathSegment(w.rootPath) && knownRootPaths.has(w.rootPath);
+      preparedWorkspaces.push({
+        id: safeId,
+        name: w.name,
+        rootPath: keepRoot ? w.rootPath : '',
+        createdAt: w.createdAt
+      });
+    }
+  }
+  const sanitizeRestoredWorkspaceRef = (rawWsId?: string): string | undefined => {
+    if (!rawWsId) return undefined;
+    if (wsIdRemap.has(rawWsId)) return wsIdRemap.get(rawWsId);
+    const trimmed = rawWsId.trim();
+    if (wsIdRemap.has(trimmed)) return wsIdRemap.get(trimmed);
+    return isSafeSandboxId(trimmed) ? trimmed : undefined;
+  };
+  const cloneConvWithSafeWorkspaceId = (c: Conversation): Conversation => {
+    const safeWsId = sanitizeRestoredWorkspaceRef(c.workspaceId);
+    if (safeWsId === c.workspaceId) return c;
+    return {
+      id: c.id,
+      title: c.title,
+      updated: c.updated,
+      pinned: c.pinned,
+      messages: c.messages,
+      personaId: c.personaId,
+      ephemeral: c.ephemeral,
+      contextStartIndex: c.contextStartIndex,
+      memoryOrganizedThrough: c.memoryOrganizedThrough,
+      overrideProviderId: c.overrideProviderId,
+      overrideModel: c.overrideModel,
+      overridePrompt: c.overridePrompt,
+      enabledMcpIds: c.enabledMcpIds,
+      enabledSkillIds: c.enabledSkillIds,
+      workspaceId: safeWsId,
+      toolPermissionMode: c.toolPermissionMode,
+      draftText: c.draftText,
+      imageGenMode: c.imageGenMode,
+      suggestions: c.suggestions
+    };
+  };
+  const clonePersonaWithSafeWorkspaceId = (p: Persona): Persona => {
+    const safeWsId = sanitizeRestoredWorkspaceRef(p.workspaceId);
+    if (safeWsId === p.workspaceId) return p;
+    return {
+      id: p.id,
+      name: p.name,
+      prompt: p.prompt,
+      avatar: p.avatar,
+      tags: p.tags,
+      providerId: p.providerId,
+      modelId: p.modelId,
+      params: p.params,
+      presetMessages: p.presetMessages,
+      customHeaders: p.customHeaders,
+      customBodyJson: p.customBodyJson,
+      mcpServerIds: p.mcpServerIds,
+      skillIds: p.skillIds,
+      builtinTools: p.builtinTools,
+      workspaceId: safeWsId,
+      quickPhrases: p.quickPhrases,
+      regexRules: p.regexRules,
+      chatBackground: p.chatBackground,
+      memoryEnabled: p.memoryEnabled,
+      autoOrganizeMemory: p.autoOrganizeMemory,
+      memoryOrganizeEveryNTurns: p.memoryOrganizeEveryNTurns,
+      memoryFullInjectionTypes: p.memoryFullInjectionTypes,
+      memoryWriteScope: p.memoryWriteScope,
+      memorySmartAddMode: p.memorySmartAddMode,
+      allowPastConversationRecall: p.allowPastConversationRecall,
+      generateConversationSummary: p.generateConversationSummary,
+      recentChatsSummaryMessageCount: p.recentChatsSummaryMessageCount,
+      worldBookIds: p.worldBookIds,
+      useAssistantAvatar: p.useAssistantAvatar,
+      useAssistantName: p.useAssistantName,
+      streamOutput: p.streamOutput,
+      allowConversationSystemPrompt: p.allowConversationSystemPrompt,
+      allowConversationPromptInjection: p.allowConversationPromptInjection,
+      appendCurrentTimeToUserMessage: p.appendCurrentTimeToUserMessage,
+      allowConversationMcp: p.allowConversationMcp,
+      useGradientBackground: p.useGradientBackground
+    };
+  };
+
   // 1. Chats
   if (allowCategory(scope.chats, Array.isArray(incoming.conversations), srcScope?.chats)) {
     const incChats = incoming.conversations || [];
     if (mode === 'overwrite') {
-      next.conversations = incChats.slice();
+      next.conversations = incChats.map((c: Conversation): Conversation => cloneConvWithSafeWorkspaceId(c));
       importedChats = incChats.length;
       for (let i = 0; i < incChats.length; i++) importedMsgs += incChats[i].messages.length;
     } else {
@@ -196,7 +308,7 @@ export function applyScopedRestore(
       for (let i = 0; i < next.conversations.length; i++) byId.set(next.conversations[i].id, next.conversations[i]);
       const list = next.conversations.slice();
       for (let i = 0; i < incChats.length; i++) {
-        const inc = incChats[i];
+        const inc = cloneConvWithSafeWorkspaceId(incChats[i]);
         const existing = byId.get(inc.id);
         if (!existing) {
           byId.set(inc.id, inc);
@@ -350,7 +462,7 @@ export function applyScopedRestore(
 
   // 3. Assistants
   if (allowCategory(scope.assistants, Array.isArray(incoming.personas), srcScope?.assistants)) {
-    const incAssts = incoming.personas || [];
+    const incAssts = (incoming.personas || []).map((p: Persona): Persona => clonePersonaWithSafeWorkspaceId(p));
     if (mode === 'overwrite' && incAssts.length > 0) {
       next.personas = incAssts.slice();
       importedAssistants = incAssts.length;
@@ -584,25 +696,16 @@ export function applyScopedRestore(
     }
   }
 
-  // 11. Workspaces (never trust arbitrary external rootPath — only keep known local paths)
-  if (allowCategory(scope.workspaces, Array.isArray(incoming.workspaces), srcScope?.workspaces)) {
-    const knownRootPaths = new Set<string>(
-      (current.workspaces || []).map((w: LocalWorkspace): string => w.rootPath).filter((p: string): boolean => p.length > 0)
-    );
-    const incWs: LocalWorkspace[] = (incoming.workspaces || []).map((w: LocalWorkspace): LocalWorkspace => ({
-      id: w.id,
-      name: w.name,
-      rootPath: (isHarmonySource && knownRootPaths.has(w.rootPath)) ? w.rootPath : '',
-      createdAt: w.createdAt
-    }));
+  // 11. Workspaces (never trust arbitrary external rootPath or traversal workspace IDs)
+  if (shouldRestoreWorkspaces) {
     if (mode === 'overwrite') {
-      next.workspaces = incWs.slice();
+      next.workspaces = preparedWorkspaces.slice();
     } else {
       const seen = new Set<string>((next.workspaces || []).map((w: LocalWorkspace): string => w.id));
-      for (let i = 0; i < incWs.length; i++) {
-        if (!seen.has(incWs[i].id)) {
-          seen.add(incWs[i].id);
-          next.workspaces!.push(incWs[i]);
+      for (let i = 0; i < preparedWorkspaces.length; i++) {
+        if (!seen.has(preparedWorkspaces[i].id)) {
+          seen.add(preparedWorkspaces[i].id);
+          next.workspaces!.push(preparedWorkspaces[i]);
         }
       }
     }

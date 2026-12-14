@@ -196,12 +196,18 @@ import {
   importFlutterFullArchive
 } from '../main/ets/core/ThirdPartyImport';
 import {
+  buildSafeAttachmentTargetPath,
   buildUnifiedDiff,
   encodeEditableTextSnapshot,
+  hasTraversalPathSegment,
+  isSafeSandboxId,
   matchSimpleGlob,
   previewKindForWorkspacePath,
   redactEnvSecrets,
+  resolveRestoredWorkspaceRootPath,
   resolveSafeWorkspacePath,
+  sanitizeAttachmentId,
+  sanitizeSandboxWorkspaceId,
   validateEditableTextBytes
 } from '../main/ets/core/WorkspaceDiff';
 import {
@@ -264,7 +270,11 @@ import {
   buildPinnedFetchDnsRule,
   buildSearchHttpOptions,
   buildWebFetchHttpOptions,
+  computeBrowserRedirectStep,
+  filterForwardedResponseHeaders,
   isBlockedFetchHost,
+  normalizeBrowserRequestHeaders,
+  parseContentTypeHeader,
   resolveRedirectUrl,
   validateWebFetchUrl
 } from '../main/ets/core/WebSearch';
@@ -3862,6 +3872,169 @@ export default function localUnitTest() {
       expect(claudeNonStream.usage?.promptTokens).assertEqual(5020);
       expect(claudeNonStream.usage?.cachedTokens).assertEqual(5000);
       expect(claudeNonStream.usage?.cacheWriteTokens).assertEqual(300);
+    });
+
+    it('codex_review_round4_workspace_and_attachment_id_sanitization', 0, () => {
+      // 1. Traversal workspace IDs ('.', '..', '../x', 'a/b', '.hidden') must be rejected
+      expect(isSafeSandboxId('ws_123-abc')).assertTrue();
+      expect(isSafeSandboxId('ws.1')).assertTrue();
+      expect(isSafeSandboxId('..')).assertFalse();
+      expect(isSafeSandboxId('.')).assertFalse();
+      expect(isSafeSandboxId('../attachments')).assertFalse();
+      expect(isSafeSandboxId('a/b')).assertFalse();
+      expect(isSafeSandboxId('a\\b')).assertFalse();
+      expect(isSafeSandboxId('ws..1')).assertFalse();
+      expect(isSafeSandboxId('.hidden')).assertFalse();
+      expect(isSafeSandboxId('trailing.')).assertFalse();
+
+      let idSeq = 0;
+      const nextUuid = (): string => 'uuid' + (++idSeq);
+      expect(sanitizeSandboxWorkspaceId('..', nextUuid)).assertEqual('ws-uuid1');
+      expect(sanitizeSandboxWorkspaceId('.', nextUuid)).assertEqual('ws-uuid2');
+      expect(sanitizeSandboxWorkspaceId('ws-safe', nextUuid)).assertEqual('ws-safe');
+
+      // 2. Restored workspace rootPath must stay strictly a single child under <filesDir>/workspaces/
+      const filesDir = '/data/storage/el2/base/haps/entry/files';
+      const fixedFromDotDot = resolveRestoredWorkspaceRootPath(filesDir, '', '..', nextUuid);
+      expect(fixedFromDotDot).assertEqual(filesDir + '/workspaces/ws-uuid3');
+      expect(hasTraversalPathSegment(fixedFromDotDot)).assertFalse();
+
+      const fixedFromNested = resolveRestoredWorkspaceRootPath(filesDir, filesDir + '/workspaces/a/b', 'ws-ok', nextUuid);
+      expect(fixedFromNested).assertEqual(filesDir + '/workspaces/ws-ok');
+
+      const keptValid = resolveRestoredWorkspaceRootPath(filesDir, filesDir + '/workspaces/ws-ok', 'ws-ok', nextUuid);
+      expect(keptValid).assertEqual(filesDir + '/workspaces/ws-ok');
+
+      // 3. resolveSafeWorkspacePath must also reject traversal segments inside workspaceRoot itself
+      let badRootRejected = false;
+      try {
+        resolveSafeWorkspacePath(filesDir + '/workspaces/..', 'attachments/secret.txt');
+      } catch (_) {
+        badRootRejected = true;
+      }
+      expect(badRootRejected).assertTrue();
+
+      // 4. applyScopedRestore remaps traversal workspace.id and bound conversation/persona workspaceId
+      const cur = initialWorkspace();
+      const evil = initialWorkspace();
+      evil.workspaces = [{ id: '..', name: 'Escape', rootPath: filesDir + '/workspaces/..', createdAt: 1000 }];
+      evil.personas = [{ id: 'p-evil', name: 'P', prompt: 'hi', workspaceId: '..' }];
+      evil.conversations = [
+        {
+          id: 'c-bound',
+          title: 'Bound',
+          updated: 2000,
+          personaId: 'p-evil',
+          workspaceId: '..',
+          messages: [{ id: 'm1', role: 'user', text: 'hi', model: '' }]
+        },
+        {
+          id: 'c-orphan',
+          title: 'Orphan',
+          updated: 2001,
+          personaId: 'default',
+          workspaceId: '../attachments',
+          messages: [{ id: 'm2', role: 'user', text: 'yo', model: '' }]
+        }
+      ];
+      const parsed = parseHarmonyBackupJson(buildHarmonyBackupJson(evil, defaultBackupScope(), {}));
+      let refSeq = 0;
+      const restored = applyScopedRestore(cur, parsed, defaultBackupScope(), 'merge', (): string => 'safe' + (++refSeq));
+      const restoredWs = restored.workspace.workspaces?.[0];
+      expect(restoredWs !== undefined).assertTrue();
+      expect(restoredWs!.id !== '..').assertTrue();
+      expect(isSafeSandboxId(restoredWs!.id)).assertTrue();
+      expect(restoredWs!.rootPath).assertEqual('');
+
+      const boundConv = restored.workspace.conversations.find((c: Conversation): boolean => c.id === 'c-bound');
+      expect(boundConv?.workspaceId).assertEqual(restoredWs!.id);
+      const orphanConv = restored.workspace.conversations.find((c: Conversation): boolean => c.id === 'c-orphan');
+      expect(orphanConv?.workspaceId === undefined).assertTrue();
+      const boundPersona = restored.workspace.personas.find((p: Persona): boolean => p.id === 'p-evil');
+      expect(boundPersona?.workspaceId).assertEqual(restoredWs!.id);
+
+      // 5. Attachment IDs with traversal must be sanitized and target paths must always use opaque filenames
+      expect(sanitizeAttachmentId('../workspace-v1', nextUuid)).assertEqual('att_uuid4');
+      expect(sanitizeAttachmentId('..', nextUuid)).assertEqual('att_uuid5');
+      expect(sanitizeAttachmentId('att-valid_1', nextUuid)).assertEqual('att-valid_1');
+
+      const attTarget = buildSafeAttachmentTargetPath(filesDir, '../workspace-v1.json', nextUuid);
+      expect(attTarget).assertEqual(filesDir + '/attachments/att_uuid6.json');
+      expect(hasTraversalPathSegment(attTarget)).assertFalse();
+      expect(attTarget.startsWith(filesDir + '/attachments/')).assertTrue();
+      const noExtTarget = buildSafeAttachmentTargetPath(filesDir, 'README', nextUuid);
+      expect(noExtTarget).assertEqual(filesDir + '/attachments/att_uuid7.bin');
+    });
+
+    it('codex_review_round4_browser_validated_transport_helpers', 0, () => {
+      // 1. Browser request header normalization strips hop-by-hop and encoding headers
+      const normHdrs = normalizeBrowserRequestHeaders([
+        { name: 'Host', value: 'evil.local' },
+        { name: 'Accept-Encoding', value: 'gzip, br' },
+        { name: 'Authorization', value: 'Bearer secret' },
+        { name: 'Accept', value: 'text/html\r\nX-Injected: 1' }
+      ], false);
+      expect(normHdrs['host'] === undefined).assertTrue();
+      expect(normHdrs['accept-encoding'] === undefined).assertTrue();
+      expect(normHdrs['authorization']).assertEqual('Bearer secret');
+      expect(normHdrs['accept']).assertEqual('text/html X-Injected: 1');
+
+      // 2. Redirect step strips sensitive headers on cross-origin redirect and downgrades 302 POST -> GET
+      const step = computeBrowserRedirectStep(
+        'https://public-a.example/submit',
+        'POST',
+        302,
+        'https://public-b.example/done',
+        { 'authorization': 'Bearer tok', 'cookie': 'sid=1', 'content-type': 'application/json', 'accept': 'text/html' },
+        true
+      );
+      expect(step.nextUrl).assertEqual('https://public-b.example/done');
+      expect(step.nextMethod).assertEqual('GET');
+      expect(step.dropBody).assertTrue();
+      expect(step.sameOrigin).assertFalse();
+      expect(step.nextHeaders['authorization'] === undefined).assertTrue();
+      expect(step.nextHeaders['cookie'] === undefined).assertTrue();
+      expect(step.nextHeaders['content-type'] === undefined).assertTrue();
+      expect(step.nextHeaders['accept']).assertEqual('text/html');
+
+      // 3. Redirect to private/internal/loopback/non-HTTP target must throw
+      const badRedirects: string[] = [
+        'http://127.0.0.1:8080/admin',
+        'http://10.0.0.5/internal',
+        'http://metadata.google.internal/computeMetadata/v1/',
+        'http://printer.local/status',
+        'file:///etc/passwd'
+      ];
+      for (let i = 0; i < badRedirects.length; i++) {
+        let threw = false;
+        try {
+          computeBrowserRedirectStep('https://public.example/go', 'GET', 302, badRedirects[i], {}, false);
+        } catch (_) {
+          threw = true;
+        }
+        expect(threw).assertTrue();
+      }
+
+      // 4. Content-Type parsing and response header forwarding skip content-encoding/transfer-encoding
+      const ctHtml = parseContentTypeHeader('text/html; charset=UTF-8');
+      expect(ctHtml.mimeType).assertEqual('text/html');
+      expect(ctHtml.encoding).assertEqual('utf-8');
+      const ctPng = parseContentTypeHeader('image/png');
+      expect(ctPng.mimeType).assertEqual('image/png');
+      expect(ctPng.encoding).assertEqual('');
+
+      const respHdrs: Record<string, Object> = {
+        'Content-Encoding': 'gzip',
+        'Transfer-Encoding': 'chunked',
+        'Content-Length': '1234',
+        'Cache-Control': 'no-cache',
+        'Set-Cookie': ['a=1; Path=/', 'b=2; Path=/']
+      };
+      const forwarded = filterForwardedResponseHeaders(respHdrs);
+      expect(forwarded.length).assertEqual(3);
+      expect(forwarded.some((h): boolean => h.name.toLowerCase() === 'content-encoding')).assertFalse();
+      expect(forwarded.some((h): boolean => h.name.toLowerCase() === 'transfer-encoding')).assertFalse();
+      expect(forwarded.some((h): boolean => h.name.toLowerCase() === 'set-cookie' && h.value === 'b=2; Path=/')).assertTrue();
     });
   });
 }

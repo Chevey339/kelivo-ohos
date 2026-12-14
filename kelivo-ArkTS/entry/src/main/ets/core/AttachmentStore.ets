@@ -16,6 +16,7 @@ import {
   selectCompressedImageResult
 } from './Models';
 import { MediaBatchRecord } from './MediaCreationModels';
+import { buildSafeAttachmentTargetPath } from './WorkspaceDiff';
 import { extractZipEntryText } from './ZipReader';
 
 export interface StorageBreakdown {
@@ -179,16 +180,16 @@ export async function extractPdfTextFromPath(path: string, maxPages: number = 40
 
 export async function saveAttachmentToSandbox(
   filesDir: string,
-  id: string,
+  _id: string,
   name: string,
-  mime: string,
+  _mime: string,
   rawBytes: Uint8Array,
-  kind: AttachmentKind
+  _kind: AttachmentKind
 ): Promise<string> {
   const dir = filesDir + '/attachments';
   await ensureDir(dir);
-  const ext = (name.split('.').pop() || 'bin').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'bin';
-  const target = dir + '/' + id + '.' + ext;
+  // Always generate an opaque sandbox filename instead of trusting caller-supplied attachment IDs.
+  const target = buildSafeAttachmentTargetPath(filesDir, name, (): string => util.generateRandomUUID(true));
   await writeBinaryFile(target, rawBytes);
   return target;
 }

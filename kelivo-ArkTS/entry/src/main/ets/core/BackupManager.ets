@@ -45,6 +45,13 @@ import {
 } from './ZipReader';
 import { readKey, readVaultMasterKey, storeKey, storeVaultMasterKey } from './Storage';
 import {
+  hasTraversalPathSegment,
+  isSafeSandboxId,
+  resolveRestoredWorkspaceRootPath,
+  sanitizeAttachmentId,
+  sanitizeSandboxWorkspaceId
+} from './WorkspaceDiff';
+import {
   ApplyRestoreOutput,
   ParsedBackupData,
   RestoreStats,
@@ -703,7 +710,7 @@ async function unwrapEncryptedBytes(
 }
 
 function isSafeLocalAttachmentPath(path: string, filesDir: string): boolean {
-  if (!path || !filesDir || path.indexOf('..') >= 0 || path.indexOf('\0') >= 0) {
+  if (!path || !filesDir || hasTraversalPathSegment(path) || path.indexOf('\\') >= 0) {
     return false;
   }
   const attPrefix = filesDir + '/attachments/';
@@ -716,6 +723,9 @@ async function remapAndSanitizeAttachment(
   extractedMap: Map<string, string>,
   filesDir: string
 ): Promise<void> {
+  if (att.id !== undefined) {
+    att.id = sanitizeAttachmentId(att.id, (): string => util.generateRandomUUID(true));
+  }
   if (att.filePath) {
     const base = att.filePath.split('/').pop() || '';
     const extracted = base ? (extractedMap.get('upload/' + base) || extractedMap.get('images/' + base)) : undefined;
@@ -919,12 +929,30 @@ export async function importBackupBytes(
     (): string => util.generateRandomUUID(true)
   );
   if (context && out.workspace.workspaces && out.workspace.workspaces.length > 0) {
-    const wsBase = context.filesDir + '/workspaces/';
+    const makeFreshId = (): string => util.generateRandomUUID(true);
+    const lateWsRemap = new Map<string, string>();
     for (let i = 0; i < out.workspace.workspaces.length; i++) {
       const w = out.workspace.workspaces[i];
-      if (!w.rootPath || w.rootPath.indexOf('..') >= 0 || !w.rootPath.startsWith(wsBase)) {
-        const safeId = (w.id || util.generateRandomUUID(true)).replace(/[^A-Za-z0-9._-]/g, '_');
-        w.rootPath = wsBase + safeId;
+      if (!isSafeSandboxId(w.id || '')) {
+        const oldId = w.id || '';
+        const freshId = sanitizeSandboxWorkspaceId(oldId, makeFreshId);
+        if (oldId.length > 0) lateWsRemap.set(oldId, freshId);
+        w.id = freshId;
+      }
+      w.rootPath = resolveRestoredWorkspaceRootPath(context.filesDir, w.rootPath, w.id, makeFreshId);
+    }
+    if (lateWsRemap.size > 0) {
+      for (let i = 0; i < out.workspace.conversations.length; i++) {
+        const c = out.workspace.conversations[i];
+        if (c.workspaceId && lateWsRemap.has(c.workspaceId)) {
+          c.workspaceId = lateWsRemap.get(c.workspaceId);
+        }
+      }
+      for (let i = 0; i < out.workspace.personas.length; i++) {
+        const p = out.workspace.personas[i];
+        if (p.workspaceId && lateWsRemap.has(p.workspaceId)) {
+          p.workspaceId = lateWsRemap.get(p.workspaceId);
+        }
       }
     }
   }

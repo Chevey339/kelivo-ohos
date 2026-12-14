@@ -25,6 +25,7 @@ import {
   previewKindForWorkspacePath,
   redactEnvSecrets,
   resolveSafeWorkspacePath,
+  sanitizeSandboxWorkspaceId,
   validateEditableTextBytes
 } from './WorkspaceDiff';
 export {
@@ -50,10 +51,11 @@ export function getWorkspacesBaseDir(filesDir: string): string {
 }
 
 export async function createSandboxWorkspace(filesDir: string, id: string, name: string): Promise<LocalWorkspace> {
-  const root = `${getWorkspacesBaseDir(filesDir)}/${id}`;
+  const safeId = sanitizeSandboxWorkspaceId(id, (): string => util.generateRandomUUID(true));
+  const root = `${getWorkspacesBaseDir(filesDir)}/${safeId}`;
   await ensureDir(root);
   return {
-    id,
+    id: safeId,
     name: name.trim().length > 0 ? name.trim() : '工作区',
     rootPath: root,
     createdAt: Date.now()

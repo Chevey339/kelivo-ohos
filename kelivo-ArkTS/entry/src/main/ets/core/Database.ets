@@ -34,6 +34,7 @@ import {
   xinyunPreset
 } from './Models';
 import { saveAttachmentToSandbox } from './AttachmentStore';
+import { sanitizeAttachmentId } from './WorkspaceDiff';
 import {
   UsageEventRow,
   UsagePurpose,
@@ -277,7 +278,7 @@ export class KelivoDatabase {
         return att;
       }
       try {
-        const id = att.id || util.generateRandomUUID(true);
+        const id = sanitizeAttachmentId(att.id || '', (): string => util.generateRandomUUID(true));
         const textBytes = util.TextEncoder.create().encodeInto(att.data);
         const savedTextPath = await saveAttachmentToSandbox(
           this.context.filesDir,
@@ -316,7 +317,7 @@ export class KelivoDatabase {
     const isBinary = att.mime.startsWith('image/') || att.mime.startsWith('audio/');
     if (!isBinary && att.data.length < 32 * 1024) return att;
     try {
-      const id = att.id || util.generateRandomUUID(true);
+      const id = sanitizeAttachmentId(att.id || '', (): string => util.generateRandomUUID(true));
       const bytes = isBinary ? new util.Base64Helper().decodeSync(att.data) : util.TextEncoder.create().encodeInto(att.data);
       const kind = att.kind || (att.mime.startsWith('image/') ? 'image' : att.mime.startsWith('audio/') ? 'audio' : 'text');
       const savedPath = await saveAttachmentToSandbox(this.context.filesDir, id, att.name, att.mime, bytes, kind);

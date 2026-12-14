@@ -49,6 +49,33 @@ export interface ValidatedBinaryFetchResult {
   finalUrl: string;
 }
 
+export interface BrowserHeaderPair {
+  name: string;
+  value: string;
+}
+
+export interface ParsedContentType {
+  mimeType: string;
+  encoding: string;
+}
+
+export interface BrowserRedirectStep {
+  nextUrl: string;
+  nextMethod: string;
+  dropBody: boolean;
+  sameOrigin: boolean;
+  nextHeaders: Record<string, string>;
+}
+
+export interface ValidatedBrowserResponse {
+  finalUrl: string;
+  statusCode: number;
+  headers: Array<BrowserHeaderPair>;
+  mimeType: string;
+  encoding: string;
+  body: Uint8Array;
+}
+
 function parseIpv4Part(part: string): number {
   if (!part) return -1;
   if (/^0x[0-9a-f]+$/i.test(part)) {
@@ -794,4 +821,333 @@ export async function fetchValidatedBinaryResource(
     return { bytes, contentType, finalUrl: currentUrl };
   }
   throw new Error('下载资源失败: 重定向次数超过上限');
+}
+
+const SKIPPED_BROWSER_REQ_HEADERS: string[] = [
+  'host',
+  'content-length',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+  'proxy-connection',
+  'te',
+  'accept-encoding'
+];
+
+const SENSITIVE_BROWSER_REQ_HEADERS: string[] = [
+  'authorization',
+  'cookie',
+  'proxy-authorization'
+];
+
+const SKIPPED_BROWSER_RESP_HEADERS: string[] = [
+  'content-encoding',
+  'transfer-encoding',
+  'content-length',
+  'connection',
+  'keep-alive',
+  'upgrade'
+];
+
+const ALLOWED_BROWSER_METHODS: string[] = [
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'DELETE',
+  'PATCH',
+  'OPTIONS'
+];
+
+export function normalizeBrowserRequestHeaders(
+  rawHeaders: Array<BrowserHeaderPair>,
+  stripSensitive: boolean = false
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < rawHeaders.length; i++) {
+    const key = (rawHeaders[i].name || '').trim().toLowerCase();
+    if (!key || /[\r\n\0]/.test(key)) continue;
+    if (SKIPPED_BROWSER_REQ_HEADERS.includes(key)) continue;
+    if (stripSensitive && SENSITIVE_BROWSER_REQ_HEADERS.includes(key)) continue;
+    const val = (rawHeaders[i].value || '').replace(/[\r\n\0]+/g, ' ').trim();
+    out[key] = val;
+  }
+  return out;
+}
+
+export function parseContentTypeHeader(rawContentType: string): ParsedContentType {
+  const raw = (rawContentType || '').trim();
+  if (!raw) {
+    return { mimeType: 'application/octet-stream', encoding: '' };
+  }
+  const segs = raw.split(';');
+  const mimeType = (segs[0] || '').trim().toLowerCase() || 'application/octet-stream';
+  let encoding = '';
+  for (let i = 1; i < segs.length; i++) {
+    const part = segs[i].trim();
+    const m = /^charset\s*=\s*"?([^";\s]+)"?/i.exec(part);
+    if (m && m[1]) {
+      encoding = m[1].trim().toLowerCase();
+      break;
+    }
+  }
+  if (!encoding && (
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/json' ||
+    mimeType === 'application/javascript' ||
+    mimeType === 'application/xml' ||
+    mimeType === 'application/xhtml+xml' ||
+    mimeType.endsWith('+xml') ||
+    mimeType.endsWith('+json')
+  )) {
+    encoding = 'utf-8';
+  }
+  return { mimeType, encoding };
+}
+
+export function filterForwardedResponseHeaders(rawHeaders: Object | undefined): Array<BrowserHeaderPair> {
+  const out: Array<BrowserHeaderPair> = [];
+  if (!rawHeaders || typeof rawHeaders !== 'object') {
+    return out;
+  }
+  const record = rawHeaders as Record<string, Object>;
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i++) {
+    const rawKey = keys[i];
+    const lowerKey = rawKey.toLowerCase();
+    if (!lowerKey || SKIPPED_BROWSER_RESP_HEADERS.includes(lowerKey)) continue;
+    const val = record[rawKey];
+    if (Array.isArray(val)) {
+      const arr = val as Object[];
+      for (let j = 0; j < arr.length; j++) {
+        const s = String(arr[j] || '').replace(/[\r\n\0]+/g, ' ').trim();
+        if (s.length > 0) {
+          out.push({ name: rawKey, value: s });
+        }
+      }
+    } else if (val !== undefined && val !== null) {
+      const s = String(val).replace(/[\r\n\0]+/g, ' ').trim();
+      if (s.length > 0) {
+        out.push({ name: rawKey, value: s });
+      }
+    }
+  }
+  return out;
+}
+
+export function computeBrowserRedirectStep(
+  currentUrl: string,
+  method: string,
+  statusCode: number,
+  locationHeader: string,
+  headers: Record<string, string>,
+  hasBody: boolean
+): BrowserRedirectStep {
+  const curParts = parseWebFetchUrlParts(currentUrl);
+  const nextRaw = resolveRedirectUrl(currentUrl, locationHeader);
+  const nextUrl = validateWebFetchUrl(nextRaw);
+  const nextParts = parseWebFetchUrlParts(nextUrl);
+  const sameOrigin = (curParts.scheme + '://' + curParts.authority) === (nextParts.scheme + '://' + nextParts.authority);
+
+  const upperMethod = (method || 'GET').toUpperCase();
+  const downgradeToGet =
+    (statusCode === 303 && upperMethod !== 'GET' && upperMethod !== 'HEAD') ||
+    ((statusCode === 301 || statusCode === 302) && upperMethod === 'POST');
+  const nextMethod = downgradeToGet ? 'GET' : upperMethod;
+  const dropBody = downgradeToGet || !hasBody;
+
+  const nextHeaders: Record<string, string> = {};
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const lk = k.toLowerCase();
+    if (!sameOrigin && SENSITIVE_BROWSER_REQ_HEADERS.includes(lk)) continue;
+    if (downgradeToGet && lk === 'content-type') continue;
+    nextHeaders[lk] = headers[k];
+  }
+  return {
+    nextUrl,
+    nextMethod,
+    dropBody,
+    sameOrigin,
+    nextHeaders
+  };
+}
+
+function mapHttpRequestMethod(method: string): http.RequestMethod {
+  switch (method) {
+    case 'HEAD': return http.RequestMethod.HEAD;
+    case 'POST': return http.RequestMethod.POST;
+    case 'PUT': return http.RequestMethod.PUT;
+    case 'DELETE': return http.RequestMethod.DELETE;
+    case 'OPTIONS': return http.RequestMethod.OPTIONS;
+    default: return http.RequestMethod.GET;
+  }
+}
+
+async function executeValidatedBrowserHop(
+  currentUrl: string,
+  parts: ParsedFetchUrlParts,
+  validatedIps: string[],
+  method: string,
+  headers: Record<string, string>,
+  body: Uint8Array | undefined,
+  maxBytes: number
+): Promise<SingleHopRawResponse> {
+  const useRcp = !isIpLiteralHost(parts.host) ||
+    (method === 'PATCH' && resolveEffectiveProxy(undefined, undefined, currentUrl) === undefined);
+
+  if (useRcp) {
+    const hdrs: rcp.RequestHeaders = {
+      'user-agent': 'Mozilla/5.0 (HarmonyOS; kelivo/1.0)'
+    };
+    const hk = Object.keys(headers);
+    for (let i = 0; i < hk.length; i++) {
+      hdrs[hk[i].toLowerCase()] = headers[hk[i]];
+    }
+    const dnsCfg: rcp.DnsConfiguration | undefined = !isIpLiteralHost(parts.host)
+      ? {
+        dnsRules: [buildPinnedFetchDnsRule(parts.bareHost, parts.port, validatedIps)],
+        happyEyeballOnDnsRule: true
+      }
+      : undefined;
+    const session = rcp.createSession({
+      requestConfiguration: {
+        dns: dnsCfg,
+        transfer: {
+          autoRedirect: false,
+          timeout: { connectMs: 12000, transferMs: 25000 }
+        },
+        proxy: 'no-proxy'
+      }
+    });
+    try {
+      const bodyBuf: ArrayBuffer | undefined = (body && body.byteLength > 0)
+        ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+        : undefined;
+      const req = bodyBuf !== undefined
+        ? new rcp.Request(currentUrl, method as rcp.HttpMethod, hdrs, bodyBuf)
+        : new rcp.Request(currentUrl, method as rcp.HttpMethod, hdrs);
+      const resp = await session.fetch(req);
+      const buf = resp.body;
+      const bin = buf ? new Uint8Array(buf) : new Uint8Array(0);
+      if (bin.length > maxBytes) {
+        throw new Error('响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+      }
+      return { statusCode: resp.statusCode, headers: resp.headers as Object, binaryBody: bin };
+    } finally {
+      session.close();
+    }
+  }
+
+  if (method === 'PATCH') {
+    throw new Error('当前全局代理模式下暂不支持对公网 IP 发起 PATCH 请求');
+  }
+  const req = http.createHttp();
+  try {
+    const opts = buildWebFetchHttpOptions(currentUrl);
+    opts.method = mapHttpRequestMethod(method);
+    opts.expectDataType = http.HttpDataType.ARRAY_BUFFER;
+    opts.maxLimit = maxBytes;
+    opts.readTimeout = 25000;
+    const merged: Record<string, string> = {
+      'user-agent': 'Mozilla/5.0 (HarmonyOS; kelivo/1.0)'
+    };
+    const hk = Object.keys(headers);
+    for (let i = 0; i < hk.length; i++) {
+      merged[hk[i].toLowerCase()] = headers[hk[i]];
+    }
+    opts.header = merged;
+    if (body && body.byteLength > 0) {
+      opts.extraData = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
+    }
+    const response = await req.request(currentUrl, opts);
+    const bin = response.result instanceof ArrayBuffer
+      ? new Uint8Array(response.result)
+      : new Uint8Array(0);
+    if (bin.length > maxBytes) {
+      throw new Error('响应内容超过大小限制 (' + Math.round(maxBytes / (1024 * 1024)) + ' MB)');
+    }
+    return { statusCode: response.responseCode, headers: response.header as Object, binaryBody: bin };
+  } finally {
+    req.destroy();
+  }
+}
+
+export async function fetchValidatedBrowserResource(
+  url: string,
+  method: string = 'GET',
+  reqHeaders: Array<BrowserHeaderPair> = [],
+  bodyBytes?: Uint8Array,
+  maxBytes: number = 15 * 1024 * 1024
+): Promise<ValidatedBrowserResponse> {
+  let currentUrl = validateWebFetchUrl(url);
+  let hopMethod = (method || 'GET').trim().toUpperCase();
+  if (!ALLOWED_BROWSER_METHODS.includes(hopMethod)) {
+    throw new Error('出于安全限制，浏览器不支持的 HTTP 方法: ' + hopMethod);
+  }
+  let hopHeaders = normalizeBrowserRequestHeaders(reqHeaders, false);
+  let hopBody: Uint8Array | undefined = bodyBytes;
+
+  for (let hop = 0; hop <= MAX_WEB_FETCH_REDIRECTS; hop++) {
+    const parts = parseWebFetchUrlParts(currentUrl);
+    const validatedIps = await resolveAndValidatePublicIps(parts.host, currentUrl);
+    const hopResp = await executeValidatedBrowserHop(
+      currentUrl,
+      parts,
+      validatedIps,
+      hopMethod,
+      hopHeaders,
+      hopBody,
+      maxBytes
+    );
+    if (isRedirectStatus(hopResp.statusCode)) {
+      if (hop >= MAX_WEB_FETCH_REDIRECTS) {
+        throw new Error('页面导航失败: 重定向次数超过上限 (' + MAX_WEB_FETCH_REDIRECTS + ')');
+      }
+      const loc = extractLocationHeader(hopResp.headers);
+      if (!loc) {
+        throw new Error('页面导航失败: 重定向响应缺少 Location 头');
+      }
+      const step = computeBrowserRedirectStep(
+        currentUrl,
+        hopMethod,
+        hopResp.statusCode,
+        loc,
+        hopHeaders,
+        hopBody !== undefined && hopBody.byteLength > 0
+      );
+      currentUrl = step.nextUrl;
+      hopMethod = step.nextMethod;
+      hopHeaders = step.nextHeaders;
+      if (step.dropBody) {
+        hopBody = undefined;
+      }
+      continue;
+    }
+    const rawCt = extractHeaderValue(hopResp.headers, 'content-type');
+    const parsedCt = parseContentTypeHeader(rawCt);
+    const body = hopResp.binaryBody || new Uint8Array(0);
+    let mimeType = parsedCt.mimeType;
+    let encoding = parsedCt.encoding;
+    if (!rawCt && body.byteLength > 0) {
+      const head = util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(
+        body.subarray(0, Math.min(256, body.byteLength))
+      );
+      if (/^\s*<!doctype|^\s*<html/i.test(head)) {
+        mimeType = 'text/html';
+        encoding = 'utf-8';
+      }
+    }
+    return {
+      finalUrl: currentUrl,
+      statusCode: hopResp.statusCode,
+      headers: filterForwardedResponseHeaders(hopResp.headers),
+      mimeType,
+      encoding,
+      body
+    };
+  }
+  throw new Error('页面导航失败: 重定向次数超过上限');
 }

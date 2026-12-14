@@ -91,8 +91,6 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
     backgroundGenerationManager.onBackground();
   }
-
-  onBackPressed(): boolean {
-    return true;
-  }
+  // Delegate unhandled root Back presses to the system default (HarmonyOS API 12+ moves the
+  // UIAbility to background without destroying it, preserving active background generations).
 }
